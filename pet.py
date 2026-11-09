@@ -21,6 +21,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from pathlib import Path
 
 # Windows-only: hides the brief console flash from background PowerShell calls.
@@ -2528,6 +2529,7 @@ class CrabPet:
     USAGE_RED = "#e5484d"
     USAGE_TRACK = "#474b58"
     RATE_LIMITS_FILE = STATE_DIR / "rate_limits.json"   # written by statusline.py
+    USAGE_URL = "https://claude.ai/settings/usage"
 
     def _rate_limits(self):
         """Real plan usage as Claude Code last reported it to the status line:
@@ -2642,8 +2644,16 @@ class CrabPet:
     def _render_usage_panel(self):
         if not self._usage_visible or self._usage_canvas is None:
             return
-        c, wd, ht = self._usage_canvas, self.USAGE_W, self.USAGE_H
+        c, wd = self._usage_canvas, self.USAGE_W
+        # Real limits only exist when Claude Code reported them through the
+        # status line (terminal sessions; the desktop app doesn't run it).
+        # Without them the panel drops the limit rows and links to Settings.
+        now = time.time()
+        rl = self._rate_limits()
+        shift = 0 if rl else -dp(102)
+        ht = self._usage_h = self.USAGE_H + shift
         c.delete("all")
+        c.configure(height=ht)
         self._draw_glass(c, wd, ht)
         pad = dp(16)
         f_title = (GLASS_FONT_MED, 10)
@@ -2651,46 +2661,45 @@ class CrabPet:
         f_value = (GLASS_FONT, 9)
         c.create_text(pad, dp(22), text="Claude usage", anchor="w", fill=GLASS_FG, font=f_title)
 
-        # Session + week limits: the real % from Claude Code (via the status
-        # line). A window Claude Code stopped reporting, or whose reset time
-        # has passed, has reset to 0%.
-        now = time.time()
-        rl = self._rate_limits()
         if rl:
             age = now - rl.get("captured_at", now)
             if age > 120:
                 c.create_text(wd - pad, dp(22), text=f"{usage_stats.fmt_duration(age)} ago",
                               anchor="e", fill=GLASS_FG_DIM, font=f_label)
         else:
-            c.create_text(wd - pad, dp(22), text="no data yet", anchor="e",
-                          fill=GLASS_FG_DIM, font=f_label)
+            link = c.create_text(wd - pad, dp(22), text="Limits ↗", anchor="e",
+                                 fill=GLASS_FG, font=f_label)
+            c.tag_bind(link, "<Button-1>", lambda e: webbrowser.open(self.USAGE_URL))
+            c.tag_bind(link, "<Enter>", lambda e: c.configure(cursor="hand2"))
+            c.tag_bind(link, "<Leave>", lambda e: c.configure(cursor=""))
+        # Session + week limits. A window Claude Code stopped reporting, or
+        # whose reset time has passed, has reset to 0%.
         for y, key, label in ((dp(50), "five_hour", "Session"), (dp(98), "seven_day", "Week")):
+            if not rl:
+                break
             c.create_text(pad, y, text=label, anchor="w", fill=GLASS_FG_DIM, font=f_label)
-            w = (rl or {}).get(key)
-            if rl is None:
-                pct, note = None, ""
-            elif not w or (w.get("resets_at") or 0) <= now:
+            w = rl.get(key)
+            if not w or (w.get("resets_at") or 0) <= now:
                 pct, note = 0.0, "reset"
             else:
                 pct = float(w.get("used_percentage") or 0)
                 note = f"resets in {usage_stats.fmt_duration(w['resets_at'] - now)}"
-            c.create_text(wd - pad, y, text="–" if pct is None else f"{round(pct)}%",
-                          anchor="e", fill=GLASS_FG, font=f_value)
-            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), (pct or 0) / 100,
-                            self.USAGE_RED if (pct or 0) >= 90 else self.USAGE_ORANGE)
+            c.create_text(wd - pad, y, text=f"{round(pct)}%", anchor="e", fill=GLASS_FG, font=f_value)
+            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), pct / 100,
+                            self.USAGE_RED if pct >= 90 else self.USAGE_ORANGE)
             if note:
                 c.create_text(pad, y + dp(31), text=note, anchor="w",
                               fill=GLASS_FG_DIM, font=f_label)
 
         st = self._usage_stats
         if st is None:
-            c.create_text(wd / 2, dp(190), text="Reading transcripts…",
+            c.create_text(wd / 2, dp(190) + shift, text="Reading transcripts…",
                           fill=GLASS_FG_DIM, font=f_label)
             return
         fmt = usage_stats.fmt_tokens
 
         # Week: daily bars for the last 7 days (today in orange).
-        y = dp(150)
+        y = dp(150) + shift
         c.create_text(pad, y, text="Last 7 days", anchor="w", fill=GLASS_FG_DIM, font=f_label)
         c.create_text(wd - pad, y, text=fmt(st["week"]), anchor="e",
                       fill=GLASS_FG, font=f_value)
@@ -2721,7 +2730,7 @@ class CrabPet:
             top = self.root.winfo_y()
             bottom = top + self.root.winfo_height()
             x = crab_x + (crab_w - self.USAGE_W) // 2
-            y = top - self.USAGE_H - dp(6)
+            y = top - getattr(self, "_usage_h", self.USAGE_H) - dp(6)
             area = monitor_work_area(crab_x + crab_w // 2, top + dp(20))
             if area:
                 left, mon_top, right, _b = area
