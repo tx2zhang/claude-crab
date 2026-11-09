@@ -2523,9 +2523,19 @@ class CrabPet:
 
     # ---------- usage panel (click the pet) ----------
 
-    USAGE_W, USAGE_H = dp(248), dp(194)
+    USAGE_W, USAGE_H = dp(248), dp(234)
     USAGE_ORANGE = "#d97757"
+    USAGE_RED = "#e5484d"
     USAGE_TRACK = "#474b58"
+    RATE_LIMITS_FILE = STATE_DIR / "rate_limits.json"   # written by statusline.py
+
+    def _rate_limits(self):
+        """Real plan usage as Claude Code last reported it to the status line:
+        {"five_hour": {...} | None, "seven_day": ..., "captured_at": ts} or None."""
+        try:
+            return json.loads(self.RATE_LIMITS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
 
     def _usage_refresh_worker(self, then_render=False):
         """Background: update the transcript index and recompute stats."""
@@ -2640,38 +2650,48 @@ class CrabPet:
         f_label = (GLASS_FONT, 8)
         f_value = (GLASS_FONT, 9)
         c.create_text(pad, dp(22), text="Claude usage", anchor="w", fill=GLASS_FG, font=f_title)
+
+        # Session + week limits: the real % from Claude Code (via the status
+        # line). A window Claude Code stopped reporting, or whose reset time
+        # has passed, has reset to 0%.
+        now = time.time()
+        rl = self._rate_limits()
+        if rl:
+            age = now - rl.get("captured_at", now)
+            if age > 120:
+                c.create_text(wd - pad, dp(22), text=f"{usage_stats.fmt_duration(age)} ago",
+                              anchor="e", fill=GLASS_FG_DIM, font=f_label)
+        else:
+            c.create_text(wd - pad, dp(22), text="no data yet", anchor="e",
+                          fill=GLASS_FG_DIM, font=f_label)
+        for y, key, label in ((dp(50), "five_hour", "Session"), (dp(98), "seven_day", "Week")):
+            c.create_text(pad, y, text=label, anchor="w", fill=GLASS_FG_DIM, font=f_label)
+            w = (rl or {}).get(key)
+            if rl is None:
+                pct, note = None, ""
+            elif not w or (w.get("resets_at") or 0) <= now:
+                pct, note = 0.0, "reset"
+            else:
+                pct = float(w.get("used_percentage") or 0)
+                note = f"resets in {usage_stats.fmt_duration(w['resets_at'] - now)}"
+            c.create_text(wd - pad, y, text="–" if pct is None else f"{round(pct)}%",
+                          anchor="e", fill=GLASS_FG, font=f_value)
+            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), (pct or 0) / 100,
+                            self.USAGE_RED if (pct or 0) >= 90 else self.USAGE_ORANGE)
+            if note:
+                c.create_text(pad, y + dp(31), text=note, anchor="w",
+                              fill=GLASS_FG_DIM, font=f_label)
+
         st = self._usage_stats
         if st is None:
-            c.create_text(wd / 2, ht / 2 + dp(8), text="Reading transcripts…",
+            c.create_text(wd / 2, dp(190), text="Reading transcripts…",
                           fill=GLASS_FG_DIM, font=f_label)
             return
         fmt = usage_stats.fmt_tokens
 
-        # Session: progress through Claude's 5-hour window + reset countdown.
-        y = dp(48)
-        c.create_text(pad, y, text="Session", anchor="w", fill=GLASS_FG_DIM, font=f_label)
-        left = None
-        if st["session_resets_in"] is not None:
-            left = st["session_resets_in"] - (time.time() - st["at"])
-        if left is not None and left > 0:
-            c.create_text(wd - pad, y, text=f"resets in {usage_stats.fmt_duration(left)}",
-                          anchor="e", fill=GLASS_FG_DIM, font=f_label)
-            elapsed = 1 - left / usage_stats.BLOCK
-            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), elapsed, self.USAGE_ORANGE)
-            c.create_text(pad, y + dp(34), text=f"{fmt(st['session'])} tokens",
-                          anchor="w", fill=GLASS_FG, font=f_value)
-        else:
-            c.create_text(wd - pad, y, text="idle", anchor="e",
-                          fill=GLASS_FG_DIM, font=f_label)
-            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), 0, self.USAGE_ORANGE)
-            c.create_text(pad, y + dp(34), text="No active session", anchor="w",
-                          fill=GLASS_FG, font=f_value)
-        c.create_text(wd - pad, y + dp(34), text=f"{st['replies_today']} replies today",
-                      anchor="e", fill=GLASS_FG_DIM, font=f_label)
-
         # Week: daily bars for the last 7 days (today in orange).
-        y = dp(110)
-        c.create_text(pad, y, text="This week", anchor="w", fill=GLASS_FG_DIM, font=f_label)
+        y = dp(150)
+        c.create_text(pad, y, text="Last 7 days", anchor="w", fill=GLASS_FG_DIM, font=f_label)
         c.create_text(wd - pad, y, text=fmt(st["week"]), anchor="e",
                       fill=GLASS_FG, font=f_value)
         days = st["days"]
