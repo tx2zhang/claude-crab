@@ -2647,10 +2647,10 @@ class CrabPet:
         c, wd = self._usage_canvas, self.USAGE_W
         # Real limits only exist when Claude Code reported them through the
         # status line (terminal sessions; the desktop app doesn't run it).
-        # Without them the panel drops the limit rows and links to Settings.
+        # Without them: the estimated session row, plus a link to Settings.
         now = time.time()
         rl = self._rate_limits()
-        shift = 0 if rl else -dp(102)
+        shift = 0 if rl else -dp(40)
         ht = self._usage_h = self.USAGE_H + shift
         c.delete("all")
         c.configure(height=ht)
@@ -2697,6 +2697,30 @@ class CrabPet:
                           fill=GLASS_FG_DIM, font=f_label)
             return
         fmt = usage_stats.fmt_tokens
+
+        if not rl:
+            # Estimate from local transcripts: progress through the 5-hour
+            # window + reset countdown.
+            y = dp(48)
+            c.create_text(pad, y, text="Session", anchor="w", fill=GLASS_FG_DIM, font=f_label)
+            left = None
+            if st["session_resets_in"] is not None:
+                left = st["session_resets_in"] - (now - st["at"])
+            if left is not None and left > 0:
+                c.create_text(wd - pad, y, text=f"resets in {usage_stats.fmt_duration(left)}",
+                              anchor="e", fill=GLASS_FG_DIM, font=f_label)
+                self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8),
+                                1 - left / usage_stats.BLOCK, self.USAGE_ORANGE)
+                c.create_text(pad, y + dp(34), text=f"{fmt(st['session'])} tokens",
+                              anchor="w", fill=GLASS_FG, font=f_value)
+            else:
+                c.create_text(wd - pad, y, text="idle", anchor="e",
+                              fill=GLASS_FG_DIM, font=f_label)
+                self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), 0, self.USAGE_ORANGE)
+                c.create_text(pad, y + dp(34), text="No active session", anchor="w",
+                              fill=GLASS_FG, font=f_value)
+            c.create_text(wd - pad, y + dp(34), text=f"{st['replies_today']} replies today",
+                          anchor="e", fill=GLASS_FG_DIM, font=f_label)
 
         # Week: daily bars for the last 7 days (today in orange).
         y = dp(150) + shift
