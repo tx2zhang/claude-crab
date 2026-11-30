@@ -872,6 +872,46 @@ class TasksPanel:
         self._sg_fold = not self._sg_fold
         self.render()
 
+    CHECKIN = Path.home() / ".claude" / "scheduled-tasks" / "tian-tasks-checkin" / "SKILL.md"
+
+    def _check_now(self):
+        """The morning check-in, on demand: sync Notion and Google Chat here
+        right away, then open a Claude session that runs the full check-in
+        (asks about cards, moves finished ones, fills them in)."""
+        if getattr(self, "_check_busy", False):
+            return
+        import os
+        import threading
+        import urllib.parse
+        self._check_busy = True
+        self.render()
+        if self.CHECKIN.exists():
+            q = (f"Run my task check-in now, same as the morning one: follow {self.CHECKIN} "
+                 "step by step.")
+            url = "claude://code/new?" + urllib.parse.urlencode(
+                {"q": q, "folder": str(Path.home() / ".claude"), "source": "desktop_action"})
+            try:
+                os.startfile(url)
+            except Exception:
+                pass
+
+        def run():
+            try:
+                self.store.sync()
+            except Exception:
+                pass
+
+            def after():
+                self._check_busy = False
+                self.render()
+                self._refresh_asks(force=True)
+                self._refresh_suggestions()
+            try:
+                self.host.root.after(0, after)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
     def _refresh_suggestions(self):
         if self._sg_busy:
             return
@@ -1374,6 +1414,24 @@ class TasksPanel:
                                                     c.itemconfigure("b_notion_txt", fill=th["text"]),
                                                     c.configure(cursor="")))
         self._click["b_notion"] = lambda: self._open(cfg.get("notion_url"))
+
+        # "Check now": the morning check-in, on demand
+        lab = "Checking" if getattr(self, "_check_busy", False) else "Check now"
+        kw = self.f_small.measure("Check now") + dp(22)
+        kx = nx - dp(6) - kw
+        k_off = self._photo(("kpill", kw, nh, 0),
+                            lambda: art.gel(kw, nh, glass_top, th["bot"], alpha=200))
+        k_on = self._photo(("kpill", kw, nh, 1), lambda: art.gel(kw, nh, a0, a1))
+        c.create_image(kx, ty - nh // 2, image=k_off, anchor="nw", tags=("b_check", "b_check_bg"))
+        c.create_text(kx + kw // 2, ty, text=lab, fill=th["text"], font=self.f_small,
+                      tags=("b_check", "b_check_txt"))
+        c.tag_bind("b_check", "<Enter>", lambda e: (c.itemconfigure("b_check_bg", image=k_on),
+                                                   c.itemconfigure("b_check_txt", fill=CHIP_INK),
+                                                   c.configure(cursor="hand2")))
+        c.tag_bind("b_check", "<Leave>", lambda e: (c.itemconfigure("b_check_bg", image=k_off),
+                                                   c.itemconfigure("b_check_txt", fill=th["text"]),
+                                                   c.configure(cursor="")))
+        self._click["b_check"] = self._check_now
 
         # Two columns of sections
         lx0 = side + dp(4)
