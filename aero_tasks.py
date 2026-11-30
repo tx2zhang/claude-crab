@@ -1416,7 +1416,7 @@ class TasksPanel:
         self._click["b_notion"] = lambda: self._open(cfg.get("notion_url"))
 
         # "Check now": the morning check-in, on demand
-        lab = "Checking" if getattr(self, "_check_busy", False) else "Check now"
+        lab = "Checking…" if getattr(self, "_check_busy", False) else "Check now"
         kw = self.f_small.measure("Check now") + dp(22)
         kx = nx - dp(6) - kw
         k_off = self._photo(("kpill", kw, nh, 0),
