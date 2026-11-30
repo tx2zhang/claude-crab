@@ -80,6 +80,9 @@ class TasksPanel:
         self._checked = {}       # task id -> {"prev": status, "to": status} this session
         self._rows = {}          # row tag -> task, for click + drag hit-testing
         self._row_y = {}         # row tag -> top y, so a drag lifts the card from its spot
+        self._row_x = {}         # row tag -> left x (the bubble sits at the start)
+        self._last_done = None   # {"t", "at"}: the card you just completed, for Undo
+        self._view_id = None     # card shown in the view popup
         self._drag = None
         self._sec_bounds = []    # [(section, y_top, y_bottom)]
         self._sec_rows = {}      # section -> [(task, row y)] as drawn
@@ -450,7 +453,12 @@ class TasksPanel:
             return
         c = self.canvas
         if not d["on"]:
-            self._toggle(d["t"])
+            tag = "row_" + d["t"]["id"]
+            rx0 = self._row_x.get(tag, 0)
+            if e.x - rx0 <= self.dp(32):
+                self._toggle(d["t"])          # the bubble: complete / undo
+            else:
+                self._toggle_view(d["t"])     # the rest of the row: view it
             return
         c.delete("ghost")
         c.delete("slot")
@@ -495,6 +503,7 @@ class TasksPanel:
         self.visible = False
         self._ask_open = None
         self._hide_pop()
+        self._hide_view()
         if self._form is not None:
             f, self._form = self._form, None
             try:
@@ -510,7 +519,8 @@ class TasksPanel:
         try:
             top = widget.winfo_toplevel() if widget is not None else None
             pw = getattr(self, "_pop_win", None)
-            return top is not None and (top is self.win or top is pw or (
+            vw = getattr(self, "_view_win", None)
+            return top is not None and (top is self.win or top is pw or top is vw or (
                 self._form is not None and top is self._form.win))
         except Exception:
             return False
@@ -529,9 +539,32 @@ class TasksPanel:
         else:
             self._checked[t["id"]] = {"prev": t["status"], "to": done}
             self.store.move(t, done)
+            self._mark_done(t)
+        self._commit()
+
+    def _mark_done(self, t):
+        self._last_done = {"t": t, "at": time.time()}
+        self.host.root.after(10500, self._expire_undo)
+
+    def _expire_undo(self):
+        if self._last_done and time.time() - self._last_done["at"] >= 10:
+            self._last_done = None
+            self.render()
+
+    def _undo_done(self):
+        ld, self._last_done = self._last_done, None
+        if not ld:
+            return
+        t = ld["t"]
+        ck = self._checked.pop(t["id"], None)
+        prev = ck["prev"] if ck else t.get("orig_status") or t.get("status")
+        done = task_data.config().get("done_status", task_data.DEFAULT_DONE)
+        # It may already be Done in Notion (live sync), so move it back explicitly.
+        self.store.move(dict(t, status=done, orig_status=done), prev)
         self._commit()
 
     def _finish(self, t):
+        self._mark_done(t)
         done = task_data.config().get("done_status", task_data.DEFAULT_DONE)
         ck = self._checked.pop(t["id"], None)
         prev = ck["prev"] if ck else t["status"]
@@ -1482,14 +1515,300 @@ class TasksPanel:
             self._click["st_wait"] = self._toggle_waiting
             c.tag_bind("st_wait", "<Enter>", lambda e: c.configure(cursor="hand2"))
             c.tag_bind("st_wait", "<Leave>", lambda e: c.configure(cursor=""))
+        ld = self._last_done
+        if ld and time.time() - ld["at"] < 10:
+            uw, uh = self.f_chip.measure("Undo") + dp(22), dp(22)
+            ux = W - side - dp(10) - uw
+            a0, a1 = th["accent"]
+            u_off = self._photo(("undo", uw, uh, 0), lambda: art.gel(uw, uh, a0, a1))
+            u_on = self._photo(("undo", uw, uh, 1),
+                               lambda: art.gel(uw, uh, art._lighter(a0, 0.3), art._lighter(a1, 0.2)))
+            c.create_image(ux, sy - uh // 2, image=u_off, anchor="nw", tags=("b_undo", "b_undo_bg"))
+            c.create_text(ux + uw // 2, sy, text="Undo", fill=CHIP_INK, font=self.f_chip, tags=("b_undo",))
+            self._hover("b_undo", u_on, u_off)
+            self._click["b_undo"] = self._undo_done
+            label = "Done: " + self._fit(ld["t"].get("title") or "Task", self.f_small, dp(200))
+            c.create_text(ux - dp(10), sy, text=label, anchor="e", fill=th["text"], font=self.f_small)
         self.host._update_usage_position()
         self.host.root.after(10, self._rehover)
+        if self._view_id:
+            c.after_idle(lambda: self._show_view(self._view_id, animate=False))
+
+    # ---------- task view popup ----------
+
+    def _toggle_view(self, t):
+        if self._view_id == t["id"]:
+            self._hide_view()
+        else:
+            self._show_view(t["id"])
+
+    def _hide_view(self):
+        self._view_id = None
+        vw = getattr(self, "_view_win", None)
+        if vw is not None:
+            try:
+                vw.withdraw()
+            except Exception:
+                pass
+
+    def _task_by_id(self, tid):
+        for rows in self._sec_rows.values():
+            for t, y in rows:
+                if t["id"] == tid:
+                    return t, y
+        return None, None
+
+    def _details(self, tid):
+        """Cached Notion details for a card: desc, assigned, images (local)."""
+        import json
+        p = task_data.STATE_DIR / "task_details" / f"{tid}.json"
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _fetch_details(self, tid):
+        """Pull Description, Assigned By and images from Notion (background)."""
+        import json
+        import threading
+        import urllib.request
+        if not task_data.has_token() or tid.startswith("local-"):
+            return
+        busy = getattr(self, "_fetching", set())
+        self._fetching = busy
+        if tid in busy:
+            return
+        busy.add(tid)
+
+        def run():
+            out = {}
+            try:
+                pg = self.store._req("GET", f"/pages/{tid}")
+                pr = pg.get("properties", {})
+                out["desc"] = "".join(x.get("plain_text", "") for x in
+                                      (pr.get("Description") or {}).get("rich_text", []))
+                people = {p["id"].replace("-", ""): p["name"] for p in task_data.config().get("people", [])}
+                out["assigned"] = ", ".join(people.get(r["id"].replace("-", ""), "")
+                                            for r in (pr.get("Assigned By") or {}).get("relation", [])).strip(", ")
+                end = ((pr.get("End Date") or {}).get("date") or {}).get("start")
+                out["end"] = end
+                d = task_data.STATE_DIR / "task_details"
+                d.mkdir(parents=True, exist_ok=True)
+                imgs = []
+                for i, f in enumerate((pr.get("Links or Images") or {}).get("files", [])[:6]):
+                    url = (f.get("file") or f.get("external") or {}).get("url")
+                    if not url:
+                        continue
+                    tmp = d / f"{tid}-{i}.tmp"
+                    try:
+                        with urllib.request.urlopen(url, timeout=20) as r:
+                            tmp.write_bytes(r.read())
+                        fmt = (Image.open(tmp).format or "png").lower()
+                        dest = d / f"{tid}-{i}.{'jpg' if fmt == 'jpeg' else fmt}"
+                        tmp.replace(dest)
+                        imgs.append(str(dest))
+                    except Exception:
+                        tmp.unlink(missing_ok=True)
+                out["images"] = imgs
+                out["fetched_at"] = time.time()
+                (d / f"{tid}.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+            busy.discard(tid)
+            try:
+                self.host.root.after(0, lambda: self._view_id == tid and self._show_view(tid, animate=False))
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def _view_thumb(self, path, s):
+        from PIL import ImageDraw
+        im = Image.open(path).convert("RGBA")
+        w, h = im.size
+        side_ = min(w, h)
+        im = im.crop(((w - side_) // 2, (h - side_) // 2, (w + side_) // 2, (h + side_) // 2)).resize((s, s), Image.LANCZOS)
+        mask = Image.new("L", (s * 3, s * 3), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, s * 3 - 1, s * 3 - 1], radius=self.dp(6) * 3, fill=255)
+        im.putalpha(mask.resize((s, s), Image.LANCZOS).point(lambda v: 255 if v > 128 else 0))
+        return im
+
+    def _show_view(self, tid, animate=True):
+        """Mini card beside the panel: title, column, dates, who asked,
+        description, images, and Open in Notion / Mark done."""
+        dp, th = self.dp, self.th
+        t, ry = self._task_by_id(tid)
+        if t is None or not self.visible:
+            self._hide_view()
+            return
+        self._view_id = tid
+        det = self._details(tid)
+        if det is None or time.time() - det.get("fetched_at", 0) > 600:
+            self._fetch_details(tid)
+        det = det or {}
+        w, pad = dp(320), dp(14)
+        inner = w - 2 * pad
+        title_l = self._wrap(t.get("title") or "Untitled", self.f_title, inner)
+        desc = det.get("desc") or t.get("desc") or ""
+        desc_l = self._wrap(desc, self.f_small, inner)[:12] if desc else []
+        if not desc and det == {} and task_data.has_token():
+            desc_l = ["Loading…"]
+        meta = []
+        sec = task_data.section_of(t.get("status"))
+        if t.get("started"):
+            meta.append("Started " + _short_date(t["started"]))
+        if det.get("assigned"):
+            meta.append("From " + det["assigned"])
+        imgs = [p for p in det.get("images", []) if Path(p).exists()]
+        ts = dp(64)
+        lh_t = self.f_title.metrics("linespace")
+        lh_s = self.f_small.metrics("linespace") + dp(2)
+        rows_img = (len(imgs) + 3) // 4
+        bh = dp(24)
+        h = (pad + dp(20) + dp(8) + len(title_l) * lh_t + (dp(4) + lh_s if meta else 0)
+             + (dp(10) + len(desc_l) * lh_s if desc_l else 0)
+             + (dp(12) + rows_img * (ts + dp(6)) if imgs else 0)
+             + dp(14) + bh + pad)
+
+        # where: beside the panel, on the side of the card's column
+        self.win.update_idletasks()
+        px, py, pw_ = self.win.winfo_rootx(), self.win.winfo_rooty(), self.win.winfo_width()
+        ci = self._sec_col.get(sec, 0)
+        left_x, right_x = px - w - dp(8), px + pw_ + dp(8)
+        sx = left_x if ci == 0 else right_x
+        sy = py + (ry or 0) - dp(6)
+        try:
+            import sys as _sys
+            mwa = getattr(_sys.modules.get("__main__"), "monitor_work_area", None)
+            area = mwa(px + dp(20), py + (ry or 0)) if mwa else None
+        except Exception:
+            area = None
+        if area:
+            l, tp, r, b = area
+            if sx < l + dp(4):
+                sx = right_x
+            if sx + w > r - dp(4):
+                sx = left_x if left_x >= l + dp(4) else max(l + dp(4), r - w - dp(4))
+            sy = max(tp + dp(4), min(sy, b - h - dp(4)))
+
+        vw = getattr(self, "_view_win", None)
+        if vw is None or not vw.winfo_exists():
+            vw = self._view_win = tk.Toplevel(self.win)
+            vw.overrideredirect(True)
+            vw.attributes("-topmost", True)
+            try:
+                vw.attributes("-transparentcolor", self.key)
+            except tk.TclError:
+                pass
+            vw.configure(bg=self.key)
+            self._view_c = tk.Canvas(vw, bg=self.key, highlightthickness=0, bd=0)
+            self._view_c.pack()
+            vw.bind("<Escape>", lambda e: self._hide_view())
+        vc = self._view_c
+        vc.delete("all")
+        vc.configure(width=w, height=h)
+        self._view_refs = []
+        col = art.SECTION_COLORS.get(sec, (170, 116, 252))
+        bg = self._photo(("viewbg", w, h, sec), lambda: art.flatten(self._view_bg(w, h, col), (255, 0, 255)))
+        vc.create_image(0, 0, image=bg, anchor="nw")
+        y = pad
+        # column chip + close
+        label = sec
+        cw_, ch_ = self.f_chip.measure(label) + dp(16), dp(19)
+        chip = self._photo(("chip", "view", sec, cw_, ch_),
+                           lambda: art.gel(cw_, ch_, art._lighter(col, 0.35), col))
+        vc.create_image(pad, y, image=chip, anchor="nw")
+        vc.create_text(pad + cw_ // 2, y + ch_ // 2, text=label, fill=CHIP_INK, font=self.f_chip)
+        xs, xc, yc = dp(4), w - pad - dp(6), y + ch_ // 2
+        for a_, b_ in (((-xs, -xs), (xs, xs)), ((-xs, xs), (xs, -xs))):
+            vc.create_line(xc + a_[0], yc + a_[1], xc + b_[0], yc + b_[1], fill=th["dim"],
+                           width=max(1, dp(1.5)), capstyle="round", tags=("vclose",))
+        vc.create_image(xc - dp(11), yc - dp(11), image=self._blank(dp(22), dp(22)), anchor="nw",
+                        tags=("vclose",))
+        vc.tag_bind("vclose", "<Button-1>", lambda e: self._hide_view())
+        vc.tag_bind("vclose", "<Enter>", lambda e: vc.configure(cursor="hand2"))
+        vc.tag_bind("vclose", "<Leave>", lambda e: vc.configure(cursor=""))
+        y += dp(20) + dp(8)
+        for ln in title_l:
+            vc.create_text(pad, y, text=ln, anchor="nw", fill=th["text"], font=self.f_title)
+            y += lh_t
+        if meta:
+            y += dp(4)
+            vc.create_text(pad, y, text="  ·  ".join(meta), anchor="nw", fill=th["dim"], font=self.f_small)
+            y += lh_s
+        if desc_l:
+            y += dp(10)
+            for ln in desc_l:
+                vc.create_text(pad, y, text=ln, anchor="nw", fill=th["text"], font=self.f_small)
+                y += lh_s
+        if imgs:
+            y += dp(12)
+            x = pad
+            for i, pth in enumerate(imgs):
+                try:
+                    ph = ImageTk.PhotoImage(self._view_thumb(pth, ts))
+                except Exception:
+                    continue
+                self._view_refs.append(ph)
+                tagi = f"vimg{i}"
+                vc.create_image(x, y, image=ph, anchor="nw", tags=(tagi,))
+                vc.tag_bind(tagi, "<Button-1>", lambda e, pth=pth: self._open_image(pth))
+                vc.tag_bind(tagi, "<Enter>", lambda e: vc.configure(cursor="hand2"))
+                vc.tag_bind(tagi, "<Leave>", lambda e: vc.configure(cursor=""))
+                x += ts + dp(6)
+                if (i + 1) % 4 == 0:
+                    x = pad
+                    y += ts + dp(6)
+            if len(imgs) % 4:
+                y += ts + dp(6)
+            y -= dp(6)
+        y += dp(14)
+        ck = self._checked.get(tid)
+        acts = [("Open in Notion", lambda: self._open(t.get("url")), False),
+                ("Undo done" if ck else "Mark done", lambda: (self._toggle(t), self._hide_view()), True)]
+        ax = pad
+        for j, (name, fn, hot) in enumerate(acts):
+            bw = self.f_small.measure(name) + dp(20)
+            if hot:
+                a0, a1 = th["accent"]
+                img = self._photo(("vbtn", name, bw, bh), lambda bw=bw, a0=a0, a1=a1: art.gel(bw, bh, a0, a1))
+            else:
+                img = self._photo(("vbtn2", name, bw, bh), lambda bw=bw: art.input_frame(bw, bh, th, dp(8), True))
+            tg = f"vb{j}"
+            vc.create_image(ax, y, image=img, anchor="nw", tags=(tg,))
+            vc.create_text(ax + bw // 2, y + bh // 2, text=name, fill=CHIP_INK if hot else th["text"],
+                           font=self.f_small, tags=(tg,))
+            vc.tag_bind(tg, "<Button-1>", lambda e, fn=fn: fn())
+            vc.tag_bind(tg, "<Enter>", lambda e: vc.configure(cursor="hand2"))
+            vc.tag_bind(tg, "<Leave>", lambda e: vc.configure(cursor=""))
+            ax += bw + dp(8)
+
+        vw.geometry(f"{w}x{h}+{sx}+{sy}")
+        vw.deiconify()
+        vw.lift()
+
+    def _view_bg(self, w, h, col):
+        from PIL import ImageDraw
+        S = 2
+        img = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        fill = tuple(min(255, v + 8) for v in self.th["input"]) + (255,)
+        d.rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=self.dp(12) * S, fill=fill,
+                            outline=tuple(col) + (190,), width=S)
+        return img.resize((w, h), Image.LANCZOS)
+
+    def _open_image(self, path):
+        import os
+        try:
+            os.startfile(path)
+        except Exception:
+            pass
 
     def _row(self, t, x0, y, x1, row_h, done, snoozed=False):
         dp, c, th = self.dp, self.canvas, self.th
         tag = "row_" + t["id"]
         self._rows[tag] = t
         self._row_y[tag] = y
+        self._row_x[tag] = x0
         ck = self._checked.get(t["id"])
         checked = bool(ck)
         rw = x1 - x0
