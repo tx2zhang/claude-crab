@@ -1169,16 +1169,44 @@ class TasksPanel:
         if self._form is not None:
             self._form.lift()
             return
-        text = it.get("text", "")
-        title = re.split(r"(?<=[.?!])\s", text)[0][:60]
-        desc = f"{text}\n\nFrom Google Chat ({it.get('from')}): {it.get('link')}"
+        # Draft the title + description from the whole conversation (Claude when
+        # signed in, else the conversation itself), then open the form with it.
+        import json
+        import subprocess
+        import sys
+        import threading
         first = (it.get("from") or "").split(" ")[0].lower()
+        self._ask_busy = True
+        self.render()
 
-        def done(data):
-            if data:
-                self._dismiss_ask(it)
-            self._form_done(data)
-        self._form = NewTaskForm(self, title, on_done=done, desc=desc, assigned_hint=first)
+        def run():
+            d = None
+            try:
+                r = subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"),
+                                    str(Path(__file__).resolve().parent / "chat_task.py"), it["id"]],
+                                   capture_output=True, text=True, encoding="utf-8", timeout=150,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                d = json.loads(r.stdout.strip().splitlines()[-1])
+            except Exception:
+                pass
+            if not d or d.get("error"):
+                d = {"title": it.get("text", "")[:60],
+                     "desc": f"{it.get('text', '')}\n\nChat: {it.get('link')}"}
+
+            def open_form():
+                self._ask_busy = False
+                self.render()
+                if self._form is not None:
+                    return
+
+                def done(data):
+                    if data:
+                        self._dismiss_ask(it)
+                    self._form_done(data)
+                self._form = NewTaskForm(self, d["title"], on_done=done, desc=d["desc"],
+                                         assigned_hint=first)
+            self.host.root.after(0, open_form)
+        threading.Thread(target=run, daemon=True).start()
 
     def _refresh_asks(self, force=False):
         """Re-read Google Chat in the background (at most every ~10 min on open)."""
@@ -1198,11 +1226,16 @@ class TasksPanel:
         self._ask_busy = True
         self.render()
         script = Path(__file__).resolve().parent / "chat_asks.py"
+        maker = Path(__file__).resolve().parent / "chat_task.py"
+        py = sys.executable.replace("pythonw.exe", "python.exe")
 
         def run():
             try:
-                subprocess.run([sys.executable.replace("pythonw.exe", "python.exe"), str(script)],
-                               capture_output=True, timeout=120,
+                subprocess.run([py, str(script)], capture_output=True, timeout=120,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                # Real requests become Notion cards on their own (needs Claude
+                # signed in; otherwise the daily check-in makes them).
+                subprocess.run([py, str(maker), "--auto"], capture_output=True, timeout=600,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception:
                 pass

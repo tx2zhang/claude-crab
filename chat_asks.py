@@ -240,7 +240,8 @@ def collect():
                       and m["createTime"] > last_mine and (m.get("text") or "").strip()]
             if theirs:
                 asks.append({"kind": "dm", "space": sp["name"], "msgs": theirs[-4:],
-                             "link": _link(sp["name"], dm=True), "where": None})
+                             "link": _link(sp["name"], dm=True), "where": None,
+                             "context": msgs[-14:]})
         else:
             for m in msgs:
                 mentioned = any(((a.get("userMention") or {}).get("user") or {}).get("name") == me
@@ -251,10 +252,19 @@ def collect():
                 replied = any((x.get("sender") or {}).get("name") == me and x["createTime"] > m["createTime"]
                               and (x.get("thread") or {}).get("name") == th for x in msgs)
                 if not replied:
+                    # context: the whole thread, plus what was said around it in the space
+                    i = msgs.index(m)
+                    around = msgs[max(0, i - 8): i + 10]
+                    thread = [x for x in msgs if (x.get("thread") or {}).get("name") == th]
+                    ctx = sorted({x["name"]: x for x in around + thread}.values(),
+                                 key=lambda x: x.get("createTime", ""))
                     asks.append({"kind": "mention", "space": sp["name"], "msgs": [m],
-                                 "link": _link(sp["name"], th), "where": sp.get("displayName")})
+                                 "link": _link(sp["name"], th), "where": sp.get("displayName"),
+                                 "context": ctx})
     senders = [(a["msgs"][-1].get("sender") or {}).get("name") for a in asks]
-    names = names_for(senders)
+    names = names_for(senders + [(x.get("sender") or {}).get("name")
+                                 for a in asks for x in a.get("context", [])])
+    my_name = None
     seen = set(_read(SEEN, []))
     items = []
     for a, who in zip(asks, senders):
@@ -265,9 +275,23 @@ def collect():
         aid = last.get("name")
         if not text or aid in seen:
             continue
+        ctx_lines, links, files = [], [], []
+        for x in a.get("context", []):
+            sx = (x.get("sender") or {}).get("name")
+            nm = "You" if sx == me else (names.get(sx) or "Someone")
+            t = (x.get("text") or "").replace(f"<{me}>", "@you")
+            t = re.sub(r"\s+", " ", re.sub(r"<users/\d+>", "@someone", t)).strip()
+            att = [at.get("contentName") for at in x.get("attachment") or [] if at.get("contentName")]
+            files += att
+            links += re.findall(r"https?://\S+", t)
+            if t or att:
+                ctx_lines.append(f"[{(x.get('createTime') or '')[:16].replace('T', ' ')}] {nm}: {t[:500]}"
+                                 + (f" (attached: {', '.join(att)})" if att else ""))
         items.append({"id": aid, "kind": a["kind"], "from": names.get(who) or "Someone",
                       "where": a["where"], "text": text[:400], "at": last.get("createTime"),
-                      "link": a["link"], "ask": bool(ASK_WORDS.search(text))})
+                      "link": a["link"], "ask": bool(ASK_WORDS.search(text)),
+                      "context": ctx_lines[-20:], "links": list(dict.fromkeys(links))[:10],
+                      "files": list(dict.fromkeys(files))[:10]})
     items = sorted(items, key=lambda x: x["at"] or "", reverse=True)
     items = [i for i in items if i["ask"]]   # "thanks!" and the like aren't asks
     return items[:12]
