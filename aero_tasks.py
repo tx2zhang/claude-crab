@@ -170,8 +170,6 @@ class TasksPanel:
     def _row_at(self, x, y):
         c = self.canvas
         for item in reversed(c.find_overlapping(x, y, x, y)):
-            if "askpop" in c.gettags(item):
-                return None
             for tag in c.gettags(item):
                 if tag in self._rows:
                     return self._rows[tag]
@@ -495,6 +493,8 @@ class TasksPanel:
 
     def hide(self):
         self.visible = False
+        self._ask_open = None
+        self._hide_pop()
         if self._form is not None:
             f, self._form = self._form, None
             try:
@@ -509,7 +509,8 @@ class TasksPanel:
     def owns(self, widget):
         try:
             top = widget.winfo_toplevel() if widget is not None else None
-            return top is not None and (top is self.win or (
+            pw = getattr(self, "_pop_win", None)
+            return top is not None and (top is self.win or top is pw or (
                 self._form is not None and top is self._form.win))
         except Exception:
             return False
@@ -967,85 +968,128 @@ class TasksPanel:
         return img.resize((w, h), Image.LANCZOS)
 
     def _show_pop(self, aid, animate=True):
+        """Full message in a small card BESIDE the panel (left side, or right
+        if there's no room), level with the row. Nothing in the list is
+        covered, so you can keep hovering down the list."""
         c, dp, th = self.canvas, self.dp, self.th
-        self._hide_pop()
         row = getattr(self, "_ask_rows", {}).get(aid)
         if not row or not self.visible:
+            self._hide_pop()
             return
         it, x0, ry, x1, row_h = row
         self._ask_open = aid
-        w = x1 - x0
+        w = dp(300)
         pad = dp(12)
         lines = self._ask_lines(it, w - 2 * pad)
         lh = self.f_small.metrics("linespace") + dp(2)
         bh = dp(22)
-        h = pad + len(lines) * lh + dp(10) + bh + pad
-        top = ry + row_h - dp(2)
-        below = top + h <= int(c.cget("height")) - dp(44)
-        if not below:
-            top = ry - h + dp(2)
-        sh_pad = dp(10)
-        shadow = self._photo(("lshadow", w, h, sh_pad), lambda: art.lift_shadow(w, h, dp(10), sh_pad))
-        c.create_image(x0 - sh_pad, top - sh_pad + dp(3), image=shadow, anchor="nw", tags=("askpop",))
-        bg = self._photo(("popbg", w, h), lambda: self._pop_bg(w, h))
-        c.create_image(x0, top, image=bg, anchor="nw", tags=("askpop", "askpop_bg"))
-        self._click["askpop_bg"] = lambda: None      # clicks on the card stay on the card
-        ty = top + pad
+        who = it.get("from") or "Someone"
+        where = it.get("where")
+        head = f"{who} · {where}" if where else who
+        h = pad + self.f_chip.metrics("linespace") + dp(6) + len(lines) * lh + dp(10) + bh + pad
+
+        # screen position: left of the panel, row-aligned
+        self.win.update_idletasks()
+        px, py = self.win.winfo_rootx(), self.win.winfo_rooty()
+        sx = px - w - dp(8)
+        sy = py + ry - dp(6)
+        try:
+            import sys as _sys
+            mwa = getattr(_sys.modules.get("__main__"), "monitor_work_area", None)
+            area = mwa(px + dp(20), py + ry) if mwa else None
+        except Exception:
+            area = None
+        side = "left"
+        if area:
+            left, top, right, bot = area
+            if sx < left + dp(4):
+                sx = px + self.win.winfo_width() + dp(8)
+                side = "right"
+            sy = max(top + dp(4), min(sy, bot - h - dp(4)))
+
+        pw = getattr(self, "_pop_win", None)
+        if pw is None or not pw.winfo_exists():
+            pw = self._pop_win = tk.Toplevel(self.win)
+            pw.overrideredirect(True)
+            pw.attributes("-topmost", True)
+            try:
+                pw.attributes("-transparentcolor", self.key)
+            except tk.TclError:
+                pass
+            pw.configure(bg=self.key)
+            self._pop_c = tk.Canvas(pw, bg=self.key, highlightthickness=0, bd=0)
+            self._pop_c.pack()
+        pc = self._pop_c
+        pc.delete("all")
+        pc.configure(width=w, height=h)
+        bg = self._photo(("popbg", w, h), lambda: art.flatten(self._pop_bg(w, h), (255, 0, 255)))
+        pc.create_image(0, 0, image=bg, anchor="nw")
+        ty = pad
+        pc.create_text(pad, ty, text=self._fit(head, self.f_chip, w - 2 * pad), anchor="nw",
+                       fill=_hex(self.ASK_COLOR), font=self.f_chip)
+        ty += self.f_chip.metrics("linespace") + dp(6)
         for ln in lines:
-            c.create_text(x0 + pad, ty, text=ln, anchor="nw", fill=th["text"], font=self.f_small,
-                          tags=("askpop",))
+            pc.create_text(pad, ty, text=ln, anchor="nw", fill=th["text"], font=self.f_small)
             ty += lh
         ty += dp(10)
-        ax = x0 + pad
+        ax = pad
         col = self.ASK_COLOR
-        acts = [("Make task", lambda it=it: self._ask_to_task(it)),
+        acts = [("Make task", lambda it=it: (self._hide_pop(), self._ask_to_task(it))),
                 ("Open chat", lambda it=it: self._open(it.get("link")))]
         for j, (name, fn) in enumerate(acts):
-            atag = f"askpop_a{j}"
+            atag = f"a{j}"
             bw = self.f_small.measure(name) + dp(18)
-            hot = j == 0
-            if hot:
+            if j == 0:
                 a0, a1 = art._lighter(col, 0.35), col
                 img = self._photo(("askbtn", name, bw, bh), lambda bw=bw, a0=a0, a1=a1:
                                   art.gel(bw, bh, a0, a1))
             else:
                 img = self._photo(("askbtn2", name, bw, bh), lambda bw=bw:
                                   art.input_frame(bw, bh, th, dp(7), True))
-            c.create_image(ax, ty, image=img, anchor="nw", tags=("askpop", atag))
-            c.create_text(ax + bw // 2, ty + bh // 2, text=name, fill=CHIP_INK if hot else th["text"],
-                          font=self.f_small, tags=("askpop", atag))
-            self._click[atag] = fn
-            c.tag_bind(atag, "<Enter>", lambda e: c.configure(cursor="hand2"))
-            c.tag_bind(atag, "<Leave>", lambda e: c.configure(cursor=""))
+            pc.create_image(ax, ty, image=img, anchor="nw", tags=(atag,))
+            pc.create_text(ax + bw // 2, ty + bh // 2, text=name,
+                           fill=CHIP_INK if j == 0 else th["text"], font=self.f_small, tags=(atag,))
+            pc.tag_bind(atag, "<Button-1>", lambda e, fn=fn: fn())
+            pc.tag_bind(atag, "<Enter>", lambda e: pc.configure(cursor="hand2"))
+            pc.tag_bind(atag, "<Leave>", lambda e: pc.configure(cursor=""))
             ax += bw + dp(6)
-        where = it.get("where")
-        if where and x1 - pad - ax > dp(40):
-            c.create_text(x1 - pad, ty + bh // 2, text=self._fit(where, self.f_small, x1 - pad - ax - dp(6)),
-                          anchor="e", fill=th["dim"], font=self.f_small, tags=("askpop",))
-        self._ask_box = (x0, min(ry, top), x1, max(ry + row_h, top + h))
-        c.tag_raise("askpop")
-        c.tag_raise("ghost")
-        if animate:
-            # small slide + settle: start 6px off, ease in over ~90ms
-            off = dp(6) if below else -dp(6)
-            c.move("askpop", 0, off)
 
-            def slide(step=0, left=off):
-                if self._ask_open != aid or step > 5:
+        if animate and side == "left":
+            pw.geometry(f"{w}x{h}+{sx + dp(8)}+{sy}")
+        elif animate:
+            pw.geometry(f"{w}x{h}+{sx - dp(8)}+{sy}")
+        else:
+            pw.geometry(f"{w}x{h}+{sx}+{sy}")
+        pw.deiconify()
+        pw.lift()
+        self._pop_rect = (sx, sy, sx + w, sy + h)
+        self._ask_box = (x0, ry, x1, ry + row_h)      # the row, in panel coords
+        if animate:
+            start = sx + (dp(8) if side == "left" else -dp(8))
+
+            def slide(step=0, cur=start):
+                if self._ask_open != aid or step > 4:
                     return
-                mv = -left * 0.45 if step < 5 else -left
-                c.move("askpop", 0, mv)
-                c.after(15, lambda: slide(step + 1, left + mv))
+                nxt = sx if step == 4 else round(cur + (sx - cur) * 0.5)
+                try:
+                    pw.geometry(f"+{nxt}+{sy}")
+                except Exception:
+                    return
+                c.after(14, lambda: slide(step + 1, nxt))
             slide()
         if not self._ask_watching:
             self._ask_watching = True
             c.after(120, self._ask_watch)
 
     def _hide_pop(self):
-        self.canvas.delete("askpop")
-        for k in [k for k in self._click if k.startswith("askpop")]:
-            self._click.pop(k, None)
+        pw = getattr(self, "_pop_win", None)
+        if pw is not None:
+            try:
+                pw.withdraw()
+            except Exception:
+                pass
         self._ask_box = None
+        self._pop_rect = None
 
     def _toggle_ask(self, it):
         if self._ask_hover_after:
@@ -1074,21 +1118,28 @@ class TasksPanel:
             self._ask_hover_after = None
 
     def _ask_watch(self):
-        """Hide the card once the mouse leaves the row and the card."""
+        """Hide the card once the mouse is off its row and off the card."""
         if self._ask_open is None or not self.visible:
             self._ask_watching = False
+            self._hide_pop()
             return
         if self._drag is None and self._form is None:
             c = self.canvas
             try:
-                px = c.winfo_pointerx() - c.winfo_rootx()
-                py = c.winfo_pointery() - c.winfo_rooty()
+                sx, sy = c.winfo_pointerx(), c.winfo_pointery()
+                px, py = sx - c.winfo_rootx(), sy - c.winfo_rooty()
             except Exception:
                 self._ask_watching = False
                 return
-            b = self._ask_box
             pad = self.dp(6)
-            if b and not (b[0] - pad <= px <= b[2] + pad and b[1] - pad <= py <= b[3] + pad):
+            b, r = self._ask_box, getattr(self, "_pop_rect", None)
+            on_row = b and b[0] - pad <= px <= b[2] + pad and b[1] - pad <= py <= b[3] + pad
+            on_card = r and r[0] - pad <= sx <= r[2] + pad and r[1] - pad <= sy <= r[3] + pad
+            # the gap between the panel and the card counts too, so you can cross it
+            in_gap = (r and b and min(r[2], c.winfo_rootx()) - pad <= sx <= max(r[0], c.winfo_rootx() + c.winfo_width()) + pad
+                      and min(r[1], c.winfo_rooty() + b[1]) - pad <= sy <= max(r[3], c.winfo_rooty() + b[3]) + pad
+                      and not (c.winfo_rootx() + self.dp(4) <= sx <= c.winfo_rootx() + c.winfo_width() - self.dp(4)))
+            if not (on_row or on_card or in_gap):
                 self._ask_open = None
                 self._hide_pop()
                 self._ask_watching = False
