@@ -52,6 +52,7 @@ walkthrough.
 
 - **Open Claude** — focuses Claude Desktop, or launches it
 - **📊 Usage** — open the usage panel (same as clicking the pet)
+- **⚙ Settings** — turn optional integrations on or off (also the gear in the usage panel)
 - **🐦 Switch to crow / 🦀 Switch to crab** — change character
 - **🎉 Cheer** — fire the cheer animation on demand
 - **✨ Duplicate crab** — spawn another crab with its own position
@@ -61,6 +62,21 @@ walkthrough.
 - **Clear always-allow** — reset the auto-allowed tools
 - **Enable/Disable autostart** — toggle the login-startup shortcut
 - **Quit crab** — close this crab instance
+
+## Optional integrations (off by default)
+
+Click the pet, then the ⚙ gear next to "Claude usage" (or right-click → ⚙ Settings).
+Each switch asks for what it needs when you turn it on. Secrets stay in `state/`, which is never committed.
+
+- **Notion tasks** — paste a Notion integration token (notion.so/my-integrations) and your task
+  database link, and share the database with the integration. Adds a Tasks panel above the usage
+  panel: check off, drag between columns, add tasks with details and images, and a "Do today" list.
+- **Google Chat asks** — make a Desktop OAuth client in Google Cloud (enable the Chat and People
+  APIs), pick its JSON file, then sign in once in your browser. Adds "Asked of you": unanswered
+  DMs and @mentions, read-only. Turn any of them into a task in one click.
+
+New cards made by scripts can announce themselves with a "Task made" speech bubble:
+`python notify_task.py --title "..." --desc "..." [--image path]`.
 
 ## Hovering a pill
 
