@@ -504,6 +504,7 @@ class TasksPanel:
         self._checked = {}
         self.render()
         self._refresh_asks()
+        self._prewarm_chats()
         self.win.deiconify()
         self.win.attributes("-topmost", True)
         self.store.push_async(then=lambda: self.host.root.after(0, self.render))
@@ -1890,7 +1891,7 @@ class TasksPanel:
                     ny += lh_s
                 # links
                 ly = sy + slot_h - pad - dp(6)
-                self._link(sx + pad, ly, "Open", lambda t=t: self._show_view(t["id"]), f"slot_o{i}",
+                self._link(sx + pad, ly, "Open chat", lambda t=t: self._open_chat(t), f"slot_o{i}",
                            acc if focus else th["text"])
                 dtag = f"slot_d{i}"
                 dw = self.f_small.measure("Done") + dp(22)
@@ -2049,6 +2050,31 @@ class TasksPanel:
             c.after_idle(lambda: self._show_view(self._view_id, animate=False))
 
     # ---------- Focus drag: reorder slots, pull Up next into a slot ----------
+
+    def _prewarm_chats(self):
+        """Read the Claude session list in the background so Open chat is instant."""
+        import threading
+
+        def run():
+            try:
+                import claude_sessions
+                claude_sessions.sessions()
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def _open_chat(self, t):
+        """Jump to the Claude chat that worked on this task; if there isn't
+        one, start a new chat about it."""
+        import os
+        try:
+            import claude_sessions
+            det = self._details(t["id"]) or {}
+            url, _ = claude_sessions.open_url(dict(t, desc=det.get("desc") or t.get("desc") or "",
+                                                   url=det.get("url") or t.get("url")))
+            os.startfile(url)
+        except Exception:
+            self._show_view(t["id"])
 
     def _fpress(self, e):
         c = self.canvas
