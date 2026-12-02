@@ -122,6 +122,9 @@ class TasksPanel:
         self.f_strike = tkfont.Font(family="Segoe UI", size=9, overstrike=1)
         self.f_small = tkfont.Font(family="Segoe UI", size=8)
         self.f_chip = tkfont.Font(family="Segoe UI Semibold", size=8)
+        self.f_head = tkfont.Font(family="Segoe UI Semibold", size=10)
+        self.f_sem = tkfont.Font(family="Segoe UI Semibold", size=9)
+        self.f_tiny = tkfont.Font(family="Segoe UI Semibold", size=7)
         win.bind("<Escape>", lambda e: self.on_close())
         # Clicks are hit-tested by hand instead of tag_bind: after a redraw
         # Tk forgets the item under a still cursor, so a second click on the
@@ -1330,6 +1333,9 @@ class TasksPanel:
         done = task_data.config().get("done_status", task_data.DEFAULT_DONE)
         cfg = task_data.config()
 
+        if self.view == "focus":
+            return self._render_focus(tasks, fetched, queue, snoozed, cfg, done)
+
         groups = {s: [] for s in task_data.SECTION_ORDER}
         for t in tasks:
             ck = self._checked.get(t["id"])
@@ -1374,64 +1380,8 @@ class TasksPanel:
                                                            status_h - dp(4)), (255, 0, 255)))
         c.create_image(0, 0, image=chrome, anchor="nw")
 
-        # Title: the crow (click to change theme), name, count
-        ty = title_h // 2 + dp(1)
-        icon = self._photo(("crow", dp(30)), lambda: art.crow_icon(dp(30)) or Image.new("RGBA", (1, 1)))
-        c.create_image(dp(14), ty, image=icon, anchor="w", tags=("crow",))
-        self._click["crow"] = self._cycle_theme
-        c.tag_bind("crow", "<Enter>", lambda e: c.configure(cursor="hand2"))
-        c.tag_bind("crow", "<Leave>", lambda e: c.configure(cursor=""))
-        tx = dp(14) + icon.width() + dp(8)
-        c.create_text(tx, ty, text="Tasks", anchor="w", fill=th["text"], font=self.f_title)
-        open_n = sum(1 for t in tasks if not self._checked.get(t["id"]) and t["status"] != done)
-        c.create_text(tx + self.f_title.measure("Tasks") + dp(8), ty + dp(1), text=f"{open_n} open",
-                      anchor="w", fill=th["dim"], font=self.f_small)
-
-        # Close orb + Notion pill
-        od = dp(22)
-        ox = W - dp(14) - od
-        o0, o1 = th["orb"]
-        off = self._photo(("orb", od, 0), lambda: art.orb(od, o0, o1, "x"))
-        on = self._photo(("orb", od, 1), lambda: art.orb(od, o0, o1, "x", hot=True))
-        c.create_image(ox, ty - od // 2, image=off, anchor="nw", tags=("close", "close_bg"))
-        self._hover("close", on, off)
-        self._click["close"] = self.on_close
-
-        nw_, nh = self.f_small.measure("Notion") + dp(22), dp(22)
-        nx = ox - dp(8) - nw_
-        glass_top = tuple(min(255, v + 40) for v in th["top"])
-        n_off = self._photo(("npill", nw_, nh, 0),
-                            lambda: art.gel(nw_, nh, glass_top, th["bot"], alpha=200))
+        self._draw_head(W, title_h, tasks, done, cfg)
         a0, a1 = th["accent"]
-        n_on = self._photo(("npill", nw_, nh, 1), lambda: art.gel(nw_, nh, a0, a1))
-        c.create_image(nx, ty - nh // 2, image=n_off, anchor="nw", tags=("b_notion", "b_notion_bg"))
-        c.create_text(nx + nw_ // 2, ty, text="Notion", fill=th["text"], font=self.f_small,
-                      tags=("b_notion", "b_notion_txt"))
-        c.tag_bind("b_notion", "<Enter>", lambda e: (c.itemconfigure("b_notion_bg", image=n_on),
-                                                    c.itemconfigure("b_notion_txt", fill=CHIP_INK),
-                                                    c.configure(cursor="hand2")))
-        c.tag_bind("b_notion", "<Leave>", lambda e: (c.itemconfigure("b_notion_bg", image=n_off),
-                                                    c.itemconfigure("b_notion_txt", fill=th["text"]),
-                                                    c.configure(cursor="")))
-        self._click["b_notion"] = lambda: self._open(cfg.get("notion_url"))
-
-        # "Check now": the morning check-in, on demand
-        lab = "Checking…" if getattr(self, "_check_busy", False) else "Check now"
-        kw = self.f_small.measure("Check now") + dp(22)
-        kx = nx - dp(6) - kw
-        k_off = self._photo(("kpill", kw, nh, 0),
-                            lambda: art.gel(kw, nh, glass_top, th["bot"], alpha=200))
-        k_on = self._photo(("kpill", kw, nh, 1), lambda: art.gel(kw, nh, a0, a1))
-        c.create_image(kx, ty - nh // 2, image=k_off, anchor="nw", tags=("b_check", "b_check_bg"))
-        c.create_text(kx + kw // 2, ty, text=lab, fill=th["text"], font=self.f_small,
-                      tags=("b_check", "b_check_txt"))
-        c.tag_bind("b_check", "<Enter>", lambda e: (c.itemconfigure("b_check_bg", image=k_on),
-                                                   c.itemconfigure("b_check_txt", fill=CHIP_INK),
-                                                   c.configure(cursor="hand2")))
-        c.tag_bind("b_check", "<Leave>", lambda e: (c.itemconfigure("b_check_bg", image=k_off),
-                                                   c.itemconfigure("b_check_txt", fill=th["text"]),
-                                                   c.configure(cursor="")))
-        self._click["b_check"] = self._check_now
 
         # Two columns of sections
         lx0 = side + dp(4)
@@ -1552,6 +1502,106 @@ class TasksPanel:
                 self._wait_row(qe, x0, wy, x1, row_h)
                 wy += row_h
 
+        self._draw_status(W, side, box_bot, status_h, pending, fetched)
+        self.host._update_usage_position()
+        self.host.root.after(10, self._rehover)
+        if self._view_id:
+            c.after_idle(lambda: self._show_view(self._view_id, animate=False))
+
+    # ---------- shared header + status line ----------
+
+    def _draw_head(self, W, title_h, tasks, done, cfg):
+        dp, c, th = self.dp, self.canvas, self.th
+        # Title: the crow (click to change theme), name, count
+        ty = title_h // 2 + dp(1)
+        icon = self._photo(("crow", dp(30)), lambda: art.crow_icon(dp(30)) or Image.new("RGBA", (1, 1)))
+        c.create_image(dp(14), ty, image=icon, anchor="w", tags=("crow",))
+        self._click["crow"] = self._cycle_theme
+        c.tag_bind("crow", "<Enter>", lambda e: c.configure(cursor="hand2"))
+        c.tag_bind("crow", "<Leave>", lambda e: c.configure(cursor=""))
+        tx = dp(14) + icon.width() + dp(8)
+        c.create_text(tx, ty, text="Tasks", anchor="w", fill=th["text"], font=self.f_title)
+        open_n = sum(1 for t in tasks if not self._checked.get(t["id"]) and t["status"] != done)
+        c.create_text(tx + self.f_title.measure("Tasks") + dp(8), ty + dp(1), text=f"{open_n} open",
+                      anchor="w", fill=th["dim"], font=self.f_small)
+
+        # Focus / Board tabs
+        ox_tabs = tx + self.f_title.measure("Tasks") + dp(8) + self.f_small.measure(f"{open_n} open") + dp(14)
+        th_h = dp(22)
+        names = (("focus", "Focus"), ("board", "Board"))
+        tws = [self.f_small.measure(n) + dp(20) for _, n in names]
+        frame = self._photo(("tabs", sum(tws) + dp(4), th_h + dp(4)),
+                            lambda: art.input_frame(sum(tws) + dp(4), th_h + dp(4), th, dp(8)))
+        c.create_image(ox_tabs - dp(2), ty - th_h // 2 - dp(2), image=frame, anchor="nw")
+        a0, a1 = th["accent"]
+        xx = ox_tabs
+        for (key, name), tw_ in zip(names, tws):
+            tag = "tab_" + key
+            on_tab = self.view == key
+            if on_tab:
+                img = self._photo(("tabon", tw_, th_h), lambda tw_=tw_: art.gel(tw_, th_h, a0, a1))
+            else:
+                img = self._blank(tw_, th_h)
+            c.create_image(xx, ty - th_h // 2, image=img, anchor="nw", tags=(tag,))
+            c.create_text(xx + tw_ // 2, ty, text=name, font=self.f_small,
+                          fill=CHIP_INK if on_tab else th["dim"], tags=(tag, tag + "_t"))
+            self._click[tag] = lambda key=key: self._set_view(key)
+            if not on_tab:
+                c.tag_bind(tag, "<Enter>", lambda e, tg=tag: (c.itemconfigure(tg + "_t", fill=th["text"]),
+                                                             c.configure(cursor="hand2")))
+                c.tag_bind(tag, "<Leave>", lambda e, tg=tag: (c.itemconfigure(tg + "_t", fill=th["dim"]),
+                                                             c.configure(cursor="")))
+            xx += tw_
+
+        # Close orb + Notion pill
+        od = dp(22)
+        ox = W - dp(14) - od
+        o0, o1 = th["orb"]
+        off = self._photo(("orb", od, 0), lambda: art.orb(od, o0, o1, "x"))
+        on = self._photo(("orb", od, 1), lambda: art.orb(od, o0, o1, "x", hot=True))
+        c.create_image(ox, ty - od // 2, image=off, anchor="nw", tags=("close", "close_bg"))
+        self._hover("close", on, off)
+        self._click["close"] = self.on_close
+
+        nw_, nh = self.f_small.measure("Notion") + dp(22), dp(22)
+        nx = ox - dp(8) - nw_
+        glass_top = tuple(min(255, v + 40) for v in th["top"])
+        n_off = self._photo(("npill", nw_, nh, 0),
+                            lambda: art.gel(nw_, nh, glass_top, th["bot"], alpha=200))
+        a0, a1 = th["accent"]
+        n_on = self._photo(("npill", nw_, nh, 1), lambda: art.gel(nw_, nh, a0, a1))
+        c.create_image(nx, ty - nh // 2, image=n_off, anchor="nw", tags=("b_notion", "b_notion_bg"))
+        c.create_text(nx + nw_ // 2, ty, text="Notion", fill=th["text"], font=self.f_small,
+                      tags=("b_notion", "b_notion_txt"))
+        c.tag_bind("b_notion", "<Enter>", lambda e: (c.itemconfigure("b_notion_bg", image=n_on),
+                                                    c.itemconfigure("b_notion_txt", fill=CHIP_INK),
+                                                    c.configure(cursor="hand2")))
+        c.tag_bind("b_notion", "<Leave>", lambda e: (c.itemconfigure("b_notion_bg", image=n_off),
+                                                    c.itemconfigure("b_notion_txt", fill=th["text"]),
+                                                    c.configure(cursor="")))
+        self._click["b_notion"] = lambda: self._open(cfg.get("notion_url"))
+
+        # "Check now": the morning check-in, on demand
+        lab = "Checking…" if getattr(self, "_check_busy", False) else "Check now"
+        kw = self.f_small.measure("Check now") + dp(22)
+        kx = nx - dp(6) - kw
+        k_off = self._photo(("kpill", kw, nh, 0),
+                            lambda: art.gel(kw, nh, glass_top, th["bot"], alpha=200))
+        k_on = self._photo(("kpill", kw, nh, 1), lambda: art.gel(kw, nh, a0, a1))
+        c.create_image(kx, ty - nh // 2, image=k_off, anchor="nw", tags=("b_check", "b_check_bg"))
+        c.create_text(kx + kw // 2, ty, text=lab, fill=th["text"], font=self.f_small,
+                      tags=("b_check", "b_check_txt"))
+        c.tag_bind("b_check", "<Enter>", lambda e: (c.itemconfigure("b_check_bg", image=k_on),
+                                                   c.itemconfigure("b_check_txt", fill=CHIP_INK),
+                                                   c.configure(cursor="hand2")))
+        c.tag_bind("b_check", "<Leave>", lambda e: (c.itemconfigure("b_check_bg", image=k_off),
+                                                   c.itemconfigure("b_check_txt", fill=th["text"]),
+                                                   c.configure(cursor="")))
+        self._click["b_check"] = self._check_now
+
+
+    def _draw_status(self, W, side, box_bot, status_h, pending, fetched):
+        dp, c, th = self.dp, self.canvas, self.th
         # Status line, floating on the potion. "N waiting" opens the list.
         sy = box_bot + status_h // 2 + dp(6)
         sx = side + dp(10)
@@ -1587,6 +1637,399 @@ class TasksPanel:
             self._click["b_undo"] = self._undo_done
             label = "Done: " + self._fit(ld["t"].get("title") or "Task", self.f_small, dp(200))
             c.create_text(ux - dp(10), sy, text=label, anchor="e", fill=th["text"], font=self.f_small)
+
+    # ---------- Focus view: In motion / Up next / Inbox ----------
+
+    @property
+    def view(self):
+        v = task_data.config().get("view", "focus")
+        return v if v in ("focus", "board") else "focus"
+
+    def _set_view(self, v):
+        if v == self.view:
+            return
+        cfg = task_data.config()
+        cfg["view"] = v
+        task_data._write(task_data.CONFIG_FILE, cfg)
+        self._hide_view()
+        self._hide_pop()
+        self._ask_open = None
+        self.render()
+
+    def _card(self, w, h, fill, edge, r=None, dashed=False):
+        """Rounded card: opaque fill + 1px edge (RGBA), drawn 2x then scaled."""
+        from PIL import ImageDraw
+        S = 2
+        r = self.dp(10) if r is None else r
+        img = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=r * S, fill=fill, outline=None)
+        if dashed:
+            # dashes along a rounded rect: draw the outline, then punch gaps
+            ol = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            ImageDraw.Draw(ol).rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=r * S,
+                                                 outline=edge, width=S)
+            a = np.array(ol)
+            step = 6 * S
+            yy, xx = np.mgrid[0:h * S, 0:w * S]
+            a[..., 3] = a[..., 3] * (((xx // step + yy // step) % 2) == 0)
+            img.alpha_composite(Image.fromarray(a))
+        else:
+            d.rounded_rectangle([0, 0, w * S - 1, h * S - 1], radius=r * S, outline=edge, width=S)
+        return img.resize((w, h), Image.LANCZOS)
+
+    def _card_photo(self, key, w, h, fill, edge, r=None, dashed=False):
+        return self._photo(("card",) + tuple(key) + (w, h),
+                           lambda: self._card(w, h, fill, edge, r, dashed))
+
+    def _glyph(self, x, y, code, color, tags=(), size=None):
+        if not hasattr(self, "f_icon"):
+            fam = "Segoe Fluent Icons" if "Segoe Fluent Icons" in tkfont.families() else "Segoe MDL2 Assets"
+            self.f_icon = tkfont.Font(family=fam, size=9)
+        return self.canvas.create_text(x, y, text=code, font=self.f_icon, fill=color, anchor="center",
+                                       tags=tags)
+
+    def _link(self, x, y, text, fn, tag, color, anchor="w"):
+        """Text link with an arrow; returns its width."""
+        c, dp = self.canvas, self.dp
+        w = self.f_chip.measure(text)
+        x0 = x if anchor == "w" else x - w - dp(16)
+        c.create_image(x0 - dp(4), y - dp(10), image=self._blank(w + dp(22), dp(20)), anchor="nw",
+                       tags=(tag,))
+        c.create_text(x0, y, text=text, anchor="w", fill=color, font=self.f_chip, tags=(tag, tag + "_t"))
+        self._glyph(x0 + w + dp(9), y + dp(1), "\uE72A", color, tags=(tag, tag + "_t"))
+        self._click[tag] = fn
+        c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2"))
+        c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor=""))
+        return w + dp(16)
+
+    def _focus_data(self, tasks, snoozed):
+        done = task_data.config().get("done_status", task_data.DEFAULT_DONE)
+        live = [t for t in tasks if t["status"] != done and not self._checked.get(t["id"])]
+        motion = task_data.apply_order("Designing", [t for t in live if t["status"] in
+                                                     ("In Design", "In progress")])
+        todo = task_data.apply_order("To do", [t for t in live if t["status"] == "Not started"])
+        sg = self._suggestions() or {}
+        sg_by = {it.get("task_id"): it for it in sg.get("items", []) if it.get("task_id")}
+        # suggestions set the priority of Up next; the rest keep your order
+        rank = {it.get("task_id"): i for i, it in enumerate(sg.get("items", []))}
+        todo.sort(key=lambda t: rank.get(t["id"], 99))
+        waiting = {"Testing": [t for t in live if task_data.section_of(t["status"]) == "Testing"],
+                   "With dev": [t for t in live if task_data.section_of(t["status"]) == "With dev"]}
+        return motion, todo, waiting, sg_by
+
+    def _next_action(self, t, sg_by):
+        it = sg_by.get(t["id"])
+        if it and it.get("steps"):
+            return it["steps"][0]
+        d = (t.get("desc") or "").strip()
+        if d:
+            return re.split(r"(?<=[.?!])\s|\n", d)[0]
+        return "No next step yet"
+
+    def _sub_line(self, t, sg_by):
+        it = sg_by.get(t["id"])
+        if it and it.get("why"):
+            return it["why"]
+        d = (t.get("desc") or "").strip()
+        if d:
+            return d.splitlines()[0]
+        return ("Added " + _short_date(t["started"])) if t.get("started") else ""
+
+    def _render_focus(self, tasks, fetched, queue, snoozed, cfg, done):
+        dp, c, th = self.dp, self.canvas, self.th
+        W = dp(self.W)
+        title_h, side, status_h = dp(46), dp(10), dp(38)
+        motion, todo, waiting, sg_by = self._focus_data(tasks, snoozed)
+        ak = self._asks()
+        asks = (ak or {}).get("items") or []
+
+        inner_x0, inner_x1 = side + dp(12), W - side - dp(12)
+        inner = inner_x1 - inner_x0
+        gap = dp(8)
+        sec_h = dp(30)
+        slot_w = (inner - 2 * gap) // 3
+        slot_h = dp(164)
+        left_w = (inner - dp(14)) * 61 // 100
+        right_w = inner - dp(14) - left_w
+        top_h, row_h2 = dp(62), dp(46)
+        MAXUP = 5
+        up_rows = todo[:MAXUP]
+        up_h = sec_h + (top_h + dp(6) if up_rows else dp(40)) + max(0, len(up_rows) - 1) * (row_h2 + dp(6)) \
+            + (dp(24) if len(todo) > MAXUP else 0)
+        inbox_items = [("ask", it) for it in asks[:6]]
+        for k in ("Testing", "With dev"):
+            if waiting[k]:
+                inbox_items.append(("wait", k))
+        ib_row = dp(46)
+        in_h = sec_h + (len(inbox_items) * ib_row + dp(8) if inbox_items else dp(40))
+
+        box_top = title_h
+        box_bot = box_top + dp(12) + sec_h + slot_h + dp(18) + max(up_h, in_h) + dp(10)
+        H = box_bot + status_h + dp(4)
+        self.h = H
+        box = (side, box_top, W - side, box_bot)
+
+        c.delete("all")
+        self._rows.clear()
+        self._row_y.clear()
+        self._sec_bounds = []
+        self._sec_rows = {}
+        self._click.clear()
+        self._entry = None
+        self._done_zone = None
+        self._ask_rows = {}
+        self._sec_col = {"Designing": 1, "To do": 0, "Testing": 1, "With dev": 1}
+        c.configure(width=W, height=H)
+        chrome = self._photo(("chrome", W, H),
+                             lambda: art.flatten(art.panel(W, H, th, self.scale, title_h, box,
+                                                           status_h - dp(4)), (255, 0, 255)))
+        c.create_image(0, 0, image=chrome, anchor="nw")
+        self._draw_head(W, title_h, tasks, done, cfg)
+
+        a0, a1 = th["accent"]
+        acc = _hex(a1)
+        fill = tuple(min(255, v + 10) for v in th["input"]) + (255,)
+        fill_hi = tuple(min(255, v + 22) for v in th["input"]) + (255,)
+        edge = tuple(min(255, v + 46) for v in th["input"]) + (255,)
+        focus_fill = tuple(int(f * 0.8 + a * 0.2) for f, a in zip(th["input"], a1)) + (255,)
+        lh_s = self.f_small.metrics("linespace") + dp(1)
+        lh_b = self.f_sem.metrics("linespace") + dp(1)
+
+        def section(x, y, name, count=None):
+            c.create_text(x, y + sec_h // 2, text=name, anchor="w", fill=th["text"], font=self.f_head)
+            if count:
+                cx = x + self.f_head.measure(name) + dp(8)
+                bw = self.f_small.measure(str(count)) + dp(12)
+                img = self._card_photo(("badge",), bw, dp(18), fill_hi, edge, r=dp(5))
+                c.create_image(cx, y + sec_h // 2, image=img, anchor="w")
+                c.create_text(cx + bw // 2, y + sec_h // 2, text=str(count), fill=th["dim"], font=self.f_small)
+
+        def hover_swap(tag, on, off):
+            c.tag_bind(tag, "<Enter>", lambda e: (c.itemconfigure(tag + "_bg", image=on),
+                                                  c.configure(cursor="hand2")))
+            c.tag_bind(tag, "<Leave>", lambda e: (c.itemconfigure(tag + "_bg", image=off),
+                                                  c.configure(cursor="")))
+
+        # ---- In motion: three slots ----
+        y = box_top + dp(12)
+        section(inner_x0, y, "In motion")
+        used = min(3, len(motion))
+        lab = f"{used} / 3 slots"
+        rx = inner_x1
+        c.create_text(rx, y + sec_h // 2, text=lab, anchor="e", fill=th["dim"], font=self.f_small)
+        dx = rx - self.f_small.measure(lab) - dp(10)
+        for i in range(3):
+            pw_ = dp(14)
+            img = self._card_photo(("pip", i < used), pw_, dp(6),
+                                   (a1 + (255,)) if i < used else fill_hi, (0, 0, 0, 0), r=dp(3))
+            c.create_image(dx - (2 - i) * (pw_ + dp(3)), y + sec_h // 2, image=img, anchor="e")
+        if len(motion) > 3:
+            c.create_text(inner_x0 + self.f_head.measure("In motion") + dp(10), y + sec_h // 2,
+                          text=f"+{len(motion) - 3} more on Board", anchor="w", fill=th["dim"],
+                          font=self.f_small)
+        y += sec_h
+        sy = y
+        for i in range(3):
+            sx = inner_x0 + i * (slot_w + gap)
+            tag = f"slot_{i}"
+            pad = dp(10)
+            if i < len(motion):
+                t = motion[i]
+                focus = i == 0
+                off = self._card_photo(("slot", focus, 0), slot_w, slot_h,
+                                       focus_fill if focus else fill, (a1 + (255,)) if focus else edge)
+                on = self._card_photo(("slot", focus, 1), slot_w, slot_h,
+                                      focus_fill if focus else fill_hi, (a1 + (255,)) if focus else edge)
+                c.create_image(sx, sy, image=off, anchor="nw", tags=(tag, tag + "_bg"))
+                hover_swap(tag, on, off)
+                self._click[tag] = lambda t=t: self._toggle_view(t)
+                self._sec_rows.setdefault("Designing", []).append((t, sy))
+                yy = sy + pad
+                c.create_text(sx + pad, yy + dp(9), text=f"SLOT 0{i + 1}", anchor="w", fill=th["dim"],
+                              font=self.f_tiny, tags=(tag,))
+                chip = "Your focus" if focus else ("In progress" if t["status"] == "In progress" else "Designing")
+                cw_ = self.f_tiny.measure(chip) + dp(14)
+                cimg = self._card_photo(("chip", focus), cw_, dp(18),
+                                        (a1 + (255,)) if focus else fill_hi, (0, 0, 0, 0), r=dp(9))
+                c.create_image(sx + slot_w - pad, yy + dp(9), image=cimg, anchor="e", tags=(tag,))
+                c.create_text(sx + slot_w - pad - cw_ // 2, yy + dp(9), text=chip,
+                              fill=CHIP_INK if focus else th["text"], font=self.f_tiny, tags=(tag,))
+                yy += dp(26)
+                for ln in self._wrap(t.get("title") or "Untitled", self.f_sem, slot_w - 2 * pad)[:2]:
+                    c.create_text(sx + pad, yy, text=ln, anchor="nw", fill=th["text"], font=self.f_sem,
+                                  tags=(tag,))
+                    yy += lh_b
+                # Next action box
+                nb_y = sy + dp(80)
+                nb_h = dp(52)
+                nimg = self._card_photo(("next", focus), slot_w - 2 * pad, nb_h,
+                                        tuple(max(0, v - 8) for v in (focus_fill if focus else fill)[:3]) + (255,),
+                                        (0, 0, 0, 0), r=dp(6))
+                c.create_image(sx + pad, nb_y, image=nimg, anchor="nw", tags=(tag,))
+                c.create_text(sx + pad + dp(7), nb_y + dp(5), text="NEXT", anchor="nw", fill=th["dim"],
+                              font=self.f_tiny, tags=(tag,))
+                nl = self._wrap(self._next_action(t, sg_by), self.f_small, slot_w - 2 * pad - dp(14))
+                if len(nl) > 1:
+                    nl = [nl[0], self._fit(" ".join(nl[1:]), self.f_small, slot_w - 2 * pad - dp(14))]
+                ny = nb_y + dp(5) + self.f_tiny.metrics("linespace")
+                for ln in nl[:2]:
+                    c.create_text(sx + pad + dp(7), ny, text=ln, anchor="nw", fill=th["text"],
+                                  font=self.f_small, tags=(tag,))
+                    ny += lh_s
+                # links
+                ly = sy + slot_h - pad - dp(6)
+                self._link(sx + pad, ly, "Open", lambda t=t: self._show_view(t["id"]), f"slot_o{i}",
+                           acc if focus else th["text"])
+                dtag = f"slot_d{i}"
+                dw = self.f_small.measure("Done") + dp(22)
+                dimg = self._card_photo(("done_b",), dw, dp(20), fill_hi, edge, r=dp(6))
+                c.create_image(sx + slot_w - pad, ly, image=dimg, anchor="e", tags=(dtag,))
+                self._glyph(sx + slot_w - pad - dw + dp(10), ly, "\uE73E", th["dim"], tags=(dtag,))
+                c.create_text(sx + slot_w - pad - dp(7), ly, text="Done", anchor="e", fill=th["text"],
+                              font=self.f_small, tags=(dtag,))
+                self._click[dtag] = lambda t=t: self._finish(t)
+                c.tag_bind(dtag, "<Enter>", lambda e: c.configure(cursor="hand2"))
+                c.tag_bind(dtag, "<Leave>", lambda e: c.configure(cursor=""))
+            else:
+                img = self._card_photo(("empty",), slot_w, slot_h, (0, 0, 0, 0), edge, dashed=True)
+                c.create_image(sx, sy, image=img, anchor="nw", tags=(tag,))
+                c.create_text(sx + pad, sy + pad + dp(9), text=f"SLOT 0{i + 1}", anchor="w",
+                              fill=th["dim"], font=self.f_tiny)
+                c.create_text(sx + slot_w // 2, sy + slot_h // 2 - dp(8), text="Free slot",
+                              fill=th["dim"], font=self.f_small)
+                if todo and i == len(motion):
+                    t = todo[0]
+                    nm = "Start next"
+                    lw = self.f_chip.measure(nm) + dp(16)
+                    self._link(sx + (slot_w - lw) // 2, sy + slot_h // 2 + dp(12), nm,
+                               lambda t=t: self._move_to_section(t, "Designing"), f"slot_s{i}", acc)
+
+        # ---- Up next ----
+        y = sy + slot_h + dp(18)
+        lx0, lx1 = inner_x0, inner_x0 + left_w
+        section(lx0, y, "Up next", len(todo) or None)
+        aw = self._link(lx1, y + sec_h // 2, "Add task", lambda: self._add(), "up_add", th["dim"], anchor="e")
+        ry = y + sec_h
+        if not up_rows:
+            c.create_text(lx0, ry + dp(14), text="Nothing queued", anchor="w", fill=th["dim"], font=self.f_small)
+        for i, t in enumerate(up_rows):
+            top = i == 0
+            rh = top_h if top else row_h2
+            tag = f"up_{i}"
+            rw = lx1 - lx0
+            if top:
+                off = self._card_photo(("uptop", 0), rw, rh, focus_fill, a1 + (255,))
+                on = self._card_photo(("uptop", 1), rw, rh, focus_fill, a1 + (255,))
+            else:
+                off = self._card_photo(("uprow", 0), rw, rh, fill, edge)
+                on = self._card_photo(("uprow", 1), rw, rh, fill_hi, edge)
+            c.create_image(lx0, ry, image=off, anchor="nw", tags=(tag, tag + "_bg"))
+            hover_swap(tag, on, off)
+            self._click[tag] = lambda t=t: self._toggle_view(t)
+            self._sec_rows.setdefault("To do", []).append((t, ry))
+            # number badge
+            bs = dp(26)
+            bimg = self._card_photo(("num", top), bs, bs, (a1 + (255,)) if top else fill_hi, (0, 0, 0, 0),
+                                    r=dp(6))
+            c.create_image(lx0 + dp(10), ry + rh // 2, image=bimg, anchor="w", tags=(tag,))
+            c.create_text(lx0 + dp(10) + bs // 2, ry + rh // 2, text=f"0{i + 1}" if i < 9 else str(i + 1),
+                          fill=CHIP_INK if top else th["dim"], font=self.f_chip, tags=(tag,))
+            tx_ = lx0 + dp(10) + bs + dp(10)
+            btn_w = (self.f_chip.measure("Start") + dp(38)) if top else dp(20)
+            text_w = lx1 - dp(12) - btn_w - dp(8) - tx_
+            ty_ = ry + (dp(8) if top else dp(7))
+            if top:
+                c.create_text(tx_, ty_, text="TOP PRIORITY", anchor="nw", fill=acc, font=self.f_tiny,
+                              tags=(tag,))
+                ty_ += self.f_tiny.metrics("linespace") + dp(1)
+            c.create_text(tx_, ty_, text=self._fit(t.get("title") or "Untitled", self.f_sem, text_w),
+                          anchor="nw", fill=th["text"], font=self.f_sem, tags=(tag,))
+            ty_ += lh_b
+            sub = self._sub_line(t, sg_by)
+            if sub:
+                c.create_text(tx_, ty_, text=self._fit(sub, self.f_small, text_w), anchor="nw",
+                              fill=th["dim"], font=self.f_small, tags=(tag,))
+            if top:
+                stag = "up_start"
+                bw, bh = btn_w, dp(26)
+                b_off = self._photo(("startbtn", bw, bh, 0), lambda: art.gel(bw, bh, a0, a1))
+                b_on = self._photo(("startbtn", bw, bh, 1),
+                                   lambda: art.gel(bw, bh, art._lighter(a0, 0.3), art._lighter(a1, 0.2)))
+                bx = lx1 - dp(12) - bw
+                c.create_image(bx, ry + rh // 2 - bh // 2, image=b_off, anchor="nw",
+                               tags=(stag, stag + "_bg"))
+                c.create_text(bx + dp(12), ry + rh // 2, text="Start", anchor="w", fill=CHIP_INK,
+                              font=self.f_chip, tags=(stag,))
+                self._glyph(bx + bw - dp(14), ry + rh // 2 + dp(1), "\uE72A", CHIP_INK, tags=(stag,))
+                self._hover(stag, b_on, b_off)
+                self._click[stag] = lambda t=t: self._move_to_section(t, "Designing")
+            else:
+                self._glyph(lx1 - dp(18), ry + rh // 2, "\uE76C", th["dim"], tags=(tag,))
+            ry += rh + dp(6)
+        if len(todo) > MAXUP:
+            self._link(lx0 + dp(2), ry + dp(8), f"{len(todo) - MAXUP} more on Board",
+                       lambda: self._set_view("board"), "up_more", th["dim"])
+
+        # ---- Inbox ----
+        rx0, rx1 = lx1 + dp(14), inner_x1
+        section(rx0, y, "Inbox", len(inbox_items) or None)
+        if ak is not None:
+            if self._ask_busy:
+                c.create_text(rx1, y + sec_h // 2, text="Checking…", anchor="e", fill=th["dim"],
+                              font=self.f_small)
+            else:
+                self._refresh_btn("ask_ref", rx1 + dp(4), y + sec_h // 2, lambda: self._refresh_asks(force=True))
+        iy = y + sec_h
+        if not inbox_items:
+            c.create_text(rx0, iy + dp(14), text="All clear", anchor="w", fill=th["dim"], font=self.f_small)
+        else:
+            ch = len(inbox_items) * ib_row + dp(8)
+            img = self._card_photo(("inbox",), rx1 - rx0, ch, fill, edge)
+            c.create_image(rx0, iy, image=img, anchor="nw")
+            yy = iy + dp(4)
+            for j, (kind, it) in enumerate(inbox_items):
+                tag = f"ib_{j}"
+                c.create_image(rx0 + dp(2), yy, image=self._blank(rx1 - rx0 - dp(4), ib_row), anchor="nw",
+                               tags=(tag,))
+                ic = dp(26)
+                iimg = self._card_photo(("ibic", kind), ic, ic, fill_hi, (0, 0, 0, 0), r=dp(6))
+                c.create_image(rx0 + dp(10), yy + ib_row // 2, image=iimg, anchor="w", tags=(tag,))
+                tw2 = rx1 - rx0 - dp(10) - ic - dp(10) - dp(10)
+                tx2 = rx0 + dp(10) + ic + dp(10)
+                if kind == "ask":
+                    self._glyph(rx0 + dp(10) + ic // 2, yy + ib_row // 2, "\uE8BD", _hex(self.ASK_COLOR),
+                                tags=(tag,))
+                    who = it.get("from") or "Someone"
+                    c.create_text(tx2, yy + dp(7), text=self._fit(who, self.f_sem, tw2), anchor="nw",
+                                  fill=th["text"], font=self.f_sem, tags=(tag,))
+                    c.create_text(tx2, yy + dp(7) + lh_b, text=self._fit(it.get("text", ""), self.f_small, tw2),
+                                  anchor="nw", fill=th["dim"], font=self.f_small, tags=(tag,))
+                    self._ask_rows[it["id"]] = (it, rx0, yy, rx1, ib_row)
+                    self._click[tag] = lambda it=it: self._toggle_ask(it)
+                    c.tag_bind(tag, "<Enter>", lambda e, it=it: self._hover_ask(it))
+                    c.tag_bind(tag, "<Leave>", lambda e: self._unhover_ask())
+                else:
+                    n = len(waiting[it])
+                    self._glyph(rx0 + dp(10) + ic // 2, yy + ib_row // 2,
+                                "\uE823", th["dim"], tags=(tag,))
+                    c.create_text(tx2, yy + dp(7), text=it, anchor="nw", fill=th["text"], font=self.f_sem,
+                                  tags=(tag,))
+                    c.create_text(tx2, yy + dp(7) + lh_b, text=f"{n} card{'s' if n != 1 else ''} waiting",
+                                  anchor="nw", fill=th["dim"], font=self.f_small, tags=(tag,))
+                    self._click[tag] = lambda: self._set_view("board")
+                    c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2"))
+                    c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor=""))
+                if j < len(inbox_items) - 1:
+                    c.create_line(tx2, yy + ib_row, rx1 - dp(10), yy + ib_row, fill=_hex(edge[:3]))
+                yy += ib_row
+        if self._ask_open in self._ask_rows:
+            c.after_idle(lambda: self._show_pop(self._ask_open, animate=False))
+        else:
+            self._ask_open = None
+
+        pending = len(queue)
+        self._draw_status(W, side, box_bot, status_h, pending, fetched)
         self.host._update_usage_position()
         self.host.root.after(10, self._rehover)
         if self._view_id:
