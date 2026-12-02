@@ -182,6 +182,8 @@ class TasksPanel:
         return None
 
     def _press(self, e):
+        if self.view == "focus":
+            return self._fpress(e)
         t = self._row_at(e.x, e.y)
         if t is not None:
             self._drag = {"t": t, "x": e.x, "y": e.y, "on": False}
@@ -214,6 +216,8 @@ class TasksPanel:
         d = self._drag
         if d is None:
             return
+        if d.get("focus"):
+            return self._fmotion(d, e)
         dp, c = self.dp, self.canvas
         if not d["on"]:
             if abs(e.x - d["x"]) < dp(5) and abs(e.y - d["y"]) < dp(5):
@@ -454,6 +458,8 @@ class TasksPanel:
         d, self._drag = self._drag, None
         if d is None:
             return
+        if d.get("focus"):
+            return self._frelease(d, e)
         c = self.canvas
         if not d["on"]:
             tag = "row_" + d["t"]["id"]
@@ -1779,6 +1785,9 @@ class TasksPanel:
         self._entry = None
         self._done_zone = None
         self._ask_rows = {}
+        self._fdrag = {}          # tag -> (task, "slot" | "up")
+        self._fslots = []         # [(x0, y0, x1, y1)]
+        self._fmotion_ids = [t["id"] for t in motion]
         self._sec_col = {"Designing": 1, "To do": 0, "Testing": 1, "With dev": 1}
         c.configure(width=W, height=H)
         chrome = self._photo(("chrome", W, H),
@@ -1834,6 +1843,7 @@ class TasksPanel:
             sx = inner_x0 + i * (slot_w + gap)
             tag = f"slot_{i}"
             pad = dp(10)
+            self._fslots.append((sx, sy, sx + slot_w, sy + slot_h))
             if i < len(motion):
                 t = motion[i]
                 focus = i == 0
@@ -1844,6 +1854,7 @@ class TasksPanel:
                 c.create_image(sx, sy, image=off, anchor="nw", tags=(tag, tag + "_bg"))
                 hover_swap(tag, on, off)
                 self._click[tag] = lambda t=t: self._toggle_view(t)
+                self._fdrag[tag] = (t, "slot")
                 self._sec_rows.setdefault("Designing", []).append((t, sy))
                 yy = sy + pad
                 c.create_text(sx + pad, yy + dp(9), text=f"SLOT 0{i + 1}", anchor="w", fill=th["dim"],
@@ -1927,6 +1938,7 @@ class TasksPanel:
             c.create_image(lx0, ry, image=off, anchor="nw", tags=(tag, tag + "_bg"))
             hover_swap(tag, on, off)
             self._click[tag] = lambda t=t: self._toggle_view(t)
+            self._fdrag[tag] = (t, "up")
             self._sec_rows.setdefault("To do", []).append((t, ry))
             # number badge
             bs = dp(26)
@@ -1972,6 +1984,7 @@ class TasksPanel:
                        lambda: self._set_view("board"), "up_more", th["dim"])
 
         # ---- Inbox ----
+        self._fup = (lx0, y, lx1, max(ry, y + sec_h + dp(40)))
         rx0, rx1 = lx1 + dp(14), inner_x1
         section(rx0, y, "Inbox", len(inbox_items) or None)
         if ak is not None:
@@ -2034,6 +2047,102 @@ class TasksPanel:
         self.host.root.after(10, self._rehover)
         if self._view_id:
             c.after_idle(lambda: self._show_view(self._view_id, animate=False))
+
+    # ---------- Focus drag: reorder slots, pull Up next into a slot ----------
+
+    def _fpress(self, e):
+        c = self.canvas
+        for item in reversed(c.find_overlapping(e.x, e.y, e.x, e.y)):
+            tags = c.gettags(item)
+            for tag in tags:
+                if tag in getattr(self, "_fdrag", {}):
+                    t, kind = self._fdrag[tag]
+                    self._drag = {"focus": True, "tag": tag, "t": t, "kind": kind,
+                                  "x": e.x, "y": e.y, "on": False}
+                    return
+                if tag in self._click:
+                    self._drag = None
+                    self._click[tag]()
+                    return
+        self._drag = None
+
+    def _ftarget(self, x, y):
+        for i, (x0, y0, x1, y1) in enumerate(self._fslots):
+            if x0 <= x <= x1 and y0 - self.dp(6) <= y <= y1 + self.dp(6):
+                return ("slot", i)
+        u = getattr(self, "_fup", None)
+        if u and u[0] <= x <= u[2] and u[1] <= y <= u[3]:
+            return ("up", None)
+        return None
+
+    def _fmotion(self, d, e):
+        dp, c, th = self.dp, self.canvas, self.th
+        if not d["on"]:
+            if abs(e.x - d["x"]) < dp(5) and abs(e.y - d["y"]) < dp(5):
+                return
+            d["on"] = True
+            self._hide_view()
+            w, h = dp(210), dp(38)
+            a0, a1 = th["accent"]
+            fill = tuple(min(255, v + 26) for v in th["input"]) + (255,)
+            img = self._card_photo(("ghost",), w, h, fill, a1 + (255,))
+            d["off"] = (dp(16), h // 2)
+            gx, gy = e.x - d["off"][0], e.y - d["off"][1]
+            c.create_image(gx, gy, image=img, anchor="nw", tags=("fghost",))
+            c.create_text(gx + dp(12), gy + h // 2,
+                          text=self._fit(d["t"].get("title") or "Untitled", self.f_sem, w - dp(24)),
+                          anchor="w", fill=th["text"], font=self.f_sem, tags=("fghost",))
+            # dim the card being moved
+            bb = c.bbox(d["tag"] + "_bg") or c.bbox(d["tag"])
+            if bb:
+                # leave a dashed hole where the card was
+                hw, hh = bb[2] - bb[0], bb[3] - bb[1]
+                edge = tuple(min(255, v + 46) for v in th["input"]) + (255,)
+                hole = self._card_photo(("hole",), hw, hh, tuple(th["input"]) + (255,), edge, dashed=True)
+                c.create_image(bb[0], bb[1], image=hole, anchor="nw", tags=("fdim",))
+            d["lx"], d["ly"] = e.x, e.y
+            c.configure(cursor="fleur")
+        c.move("fghost", e.x - d["lx"], e.y - d["ly"])
+        d["lx"], d["ly"] = e.x, e.y
+        tgt = self._ftarget(e.x, e.y)
+        if tgt != d.get("tgt"):
+            d["tgt"] = tgt
+            c.delete("fhl")
+            box = None
+            if tgt and tgt[0] == "slot":
+                box = self._fslots[tgt[1]]
+            elif tgt and tgt[0] == "up" and d["kind"] == "slot":
+                box = self._fup
+            if box:
+                x0, y0, x1, y1 = box
+                a1 = th["accent"][1]
+                img = self._card_photo(("hl",), x1 - x0 + dp(6), y1 - y0 + dp(6), (0, 0, 0, 0),
+                                       a1 + (255,), r=dp(12))
+                c.create_image(x0 - dp(3), y0 - dp(3), image=img, anchor="nw", tags=("fhl",))
+                c.tag_lower("fhl", "fghost")
+        c.tag_raise("fghost")
+
+    def _frelease(self, d, e):
+        c = self.canvas
+        c.configure(cursor="")
+        if not d["on"]:
+            fn = self._click.get(d["tag"])
+            if fn:
+                fn()
+            return
+        c.delete("fghost", "fhl", "fdim")
+        t, tgt = d["t"], self._ftarget(e.x, e.y)
+        if tgt and tgt[0] == "slot":
+            ids = [i for i in self._fmotion_ids if i != t["id"]]
+            ids.insert(min(tgt[1], len(ids)), t["id"])
+            task_data.save_order("Designing", ids)
+            if d["kind"] == "up":
+                self._move_to_section(t, "Designing")   # renders + syncs
+                return
+        elif tgt and tgt[0] == "up" and d["kind"] == "slot":
+            self._move_to_section(t, "To do")
+            return
+        self.render()
 
     # ---------- task view popup ----------
 
