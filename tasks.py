@@ -132,7 +132,8 @@ class TaskStore:
         for q in queue:
             t = tasks.get(q["id"])
             if q.get("op") == "create":
-                tasks[q["id"]] = {"id": q["id"], "title": q["title"], "status": "Not started",
+                tasks[q["id"]] = {"id": q["id"], "title": q["title"], "status": q.get("status") or "Not started",
+                                  "orig_status": q.get("status") or "Not started",
                                   "url": None, "started": date.today().isoformat(), "local": True}
             elif t is not None and q.get("to"):
                 t["status"] = q["to"]
@@ -240,6 +241,8 @@ class TaskStore:
             return json.loads(r.read().decode())
 
     def push_async(self, then=None):
+        if self.syncing:
+            self._again = True     # run once more when the current sync ends
         if not has_token() or self.syncing:
             if then:
                 then()
@@ -310,6 +313,9 @@ class TaskStore:
             return False
         finally:
             self.syncing = False
+            if getattr(self, "_again", False):
+                self._again = False
+                threading.Thread(target=self.sync, daemon=True).start()
 
     def pull(self):
         cfg = config()

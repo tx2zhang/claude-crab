@@ -1789,6 +1789,7 @@ class TasksPanel:
         self._fdrag = {}          # tag -> (task, "slot" | "up")
         self._fslots = []         # [(x0, y0, x1, y1)]
         self._fmotion_ids = [t["id"] for t in motion]
+        self._fmotion_tasks = list(motion)
         self._sec_col = {"Designing": 1, "To do": 0, "Testing": 1, "With dev": 1}
         c.configure(width=W, height=H)
         chrome = self._photo(("chrome", W, H),
@@ -2159,10 +2160,28 @@ class TasksPanel:
         c.delete("fghost", "fhl", "fdim")
         t, tgt = d["t"], self._ftarget(e.x, e.y)
         if tgt and tgt[0] == "slot":
-            ids = [i for i in self._fmotion_ids if i != t["id"]]
-            ids.insert(min(tgt[1], len(ids)), t["id"])
-            task_data.save_order("Designing", ids)
-            if d["kind"] == "up":
+            ids = list(self._fmotion_ids)
+            i = min(tgt[1], len(ids))
+            if d["kind"] == "slot":
+                # swap the two slots
+                j = ids.index(t["id"])
+                if i < len(ids):
+                    ids[i], ids[j] = ids[j], ids[i]
+                task_data.save_order("Designing", ids)
+            else:
+                # Up next card takes the slot; the card that was there
+                # goes back to Up next when all 3 slots are full
+                out = ids[i] if i < len(ids) and len(ids) >= 3 else None
+                if out:
+                    ids[i] = t["id"]
+                else:
+                    ids.insert(i, t["id"])
+                task_data.save_order("Designing", ids)
+                if out:
+                    o = next((x for x in self._fmotion_tasks if x["id"] == out), None)
+                    if o:
+                        self._checked.pop(o["id"], None)
+                        self.store.move(o, task_data.SECTION_STATUS["To do"])
                 self._move_to_section(t, "Designing")   # renders + syncs
                 return
         elif tgt and tgt[0] == "up" and d["kind"] == "slot":
