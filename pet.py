@@ -21,6 +21,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from pathlib import Path
 
 # Windows-only: hides the brief console flash from background PowerShell calls.
@@ -76,6 +77,10 @@ try:
     import halloween as halloween_art
 except Exception:
     halloween_art = None
+try:
+    import aero_tasks   # Notion task checklist, stacked above the usage panel
+except Exception:
+    aero_tasks = None
 
 ROOT = Path(os.path.expanduser("~/.claude/pet"))
 STATE_DIR = ROOT / "state"
@@ -818,6 +823,9 @@ def _user_text(obj):
     return None
 
 
+_LABEL_CACHE = {}   # transcript path -> {"pos", "custom", "ai", "first_user", "lines"}
+
+
 def extract_label_from_transcript(path):
     """Best human-readable label for a session, in priority order:
       1. custom-title  — the user's explicit rename
@@ -826,46 +834,58 @@ def extract_label_from_transcript(path):
          brand-new chat reads like "turn this into light" instead of a
          generic "new chat". Garbage (file drops, Caveats, slash commands,
          system tags) is filtered out.
+
+    Incremental: transcripts only grow, so we remember how far we've read
+    and only scan new lines. Lines are JSON-parsed only when they can be a
+    title or the first prompt. (Re-parsing every transcript from the top
+    every few seconds froze the pet for seconds at a time.)
     """
     if not path:
         return None
     try:
-        custom = None
-        ai = None
-        first_user = None
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for i, raw in enumerate(f):
-                if i > 5000:
-                    break
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    obj = json.loads(raw)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                t = obj.get("type")
-                if t == "custom-title":
-                    title = obj.get("customTitle")
-                    if title:
-                        custom = title
-                elif t == "ai-title":
-                    title = obj.get("aiTitle")
-                    if title:
-                        ai = title
-                elif t == "user" and first_user is None:
-                    txt = _user_text(obj)
-                    # Skip junk: file drops (@...), Caveats / system tags,
-                    # slash commands. _is_garbage_label catches most; also
-                    # skip anything starting with '/' (a slash command).
-                    if txt and not txt.startswith("/") and not _is_garbage_label(txt):
-                        first_user = txt
-        return (_short_label(custom) or _short_label(ai)
-                or _short_label(first_user))
-    except Exception:
+        size = os.path.getsize(path)
+    except OSError:
         return None
+    c = _LABEL_CACHE.get(path)
+    if c is None or size < c["pos"]:
+        c = _LABEL_CACHE[path] = {"pos": 0, "custom": None, "ai": None,
+                                  "first_user": None, "lines": 0}
+    if size > c["pos"]:
+        try:
+            with open(path, "rb") as f:
+                f.seek(c["pos"])
+                data = f.read()
+            # Only complete lines; a half-written last line waits for next time.
+            cut = data.rfind(b"\n")
+            if cut >= 0:
+                c["pos"] += cut + 1
+                for raw in data[:cut].split(b"\n"):
+                    c["lines"] += 1
+                    is_title = b'"custom-title"' in raw or b'"ai-title"' in raw
+                    want_user = (c["first_user"] is None and c["lines"] <= 5000
+                                 and b'"type":"user"' in raw)
+                    if not (is_title or want_user):
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    t = obj.get("type")
+                    if t == "custom-title":
+                        c["custom"] = obj.get("customTitle") or c["custom"]
+                    elif t == "ai-title":
+                        c["ai"] = obj.get("aiTitle") or c["ai"]
+                    elif t == "user" and c["first_user"] is None:
+                        txt = _user_text(obj)
+                        # Skip junk: file drops, Caveats / system tags, slash commands.
+                        if txt and not txt.startswith("/") and not _is_garbage_label(txt):
+                            c["first_user"] = txt
+        except Exception:
+            return None
+    return (_short_label(c["custom"]) or _short_label(c["ai"])
+            or _short_label(c["first_user"]))
 
 
 EMOJI_FONT_PATH = "C:/Windows/Fonts/seguiemj.ttf"
@@ -1318,6 +1338,7 @@ class CrabPet:
         self._usage_visible = False
         self._usage_opened_at = self._usage_closed_at = 0.0
         self._usage_tick_after = None
+        self._tasks_panel = None
         self._usage_stats = None
         self._usage_index = None
         self._usage_lock = threading.Lock()
@@ -1333,6 +1354,7 @@ class CrabPet:
 
         self.poll()
         self._topmost_loop()
+        self.root.after(6000, self._prewarm_tasks_panel)
         self._pulse_tick()
 
     # ---------- frosted-glass helpers ----------
@@ -2031,6 +2053,7 @@ class CrabPet:
         items = [
             ("Open Claude", self.focus_or_launch_claude),
             ("📊 Usage", self.toggle_usage_panel),
+            ("⚙ Settings", self.open_settings),
             ("🙈 Hide status card" if self.settings.get("show_card", True) else "💬 Show status card",
              self.toggle_card),
             ("🎉 Cheer", self._manual_cheer),
@@ -2523,9 +2546,20 @@ class CrabPet:
 
     # ---------- usage panel (click the pet) ----------
 
-    USAGE_W, USAGE_H = dp(248), dp(194)
+    USAGE_W, USAGE_H = dp(248), dp(234)
     USAGE_ORANGE = "#d97757"
+    USAGE_RED = "#e5484d"
     USAGE_TRACK = "#474b58"
+    RATE_LIMITS_FILE = STATE_DIR / "rate_limits.json"   # written by statusline.py
+    USAGE_URL = "https://claude.ai/settings/usage"
+
+    def _rate_limits(self):
+        """Real plan usage as Claude Code last reported it to the status line:
+        {"five_hour": {...} | None, "seven_day": ..., "captured_at": ts} or None."""
+        try:
+            return json.loads(self.RATE_LIMITS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
 
     def _usage_refresh_worker(self, then_render=False):
         """Background: update the transcript index and recompute stats."""
@@ -2562,6 +2596,8 @@ class CrabPet:
         self._render_usage_panel()
         self._usage_window.deiconify()
         self._usage_window.attributes("-topmost", True)
+        if self._tasks_on():
+            self._show_tasks_panel()
         self._update_usage_position()
         try:
             self._usage_window.focus_force()
@@ -2595,6 +2631,8 @@ class CrabPet:
             self._usage_window.withdraw()
         except Exception:
             pass
+        if self._tasks_panel is not None:
+            self._tasks_panel.hide()
         self._update_pill_window()
 
     def _build_usage_window(self):
@@ -2613,9 +2651,90 @@ class CrabPet:
         # Dismiss: click the panel, click anywhere else, or Esc.
         canvas.bind("<Button-1>", self._close_usage_panel)
         win.bind("<Escape>", self._close_usage_panel)
-        win.bind("<FocusOut>", self._close_usage_panel)
+        win.bind("<FocusOut>", self._stack_focus_out)
         win.withdraw()
         self._usage_window, self._usage_canvas = win, canvas
+
+    # ---------- tasks panel (stacked above usage) ----------
+
+    def _tasks_on(self):
+        """Tasks panel needs the Notion integration switched on and set up."""
+        try:
+            import integrations
+            return integrations.enabled(self.settings, "notion") and integrations.notion_ready()
+        except Exception:
+            return False
+
+    def open_settings(self):
+        try:
+            import integrations
+            integrations.SettingsWindow(self)
+        except Exception as e:
+            self.show_toast(f"Settings failed: {e}")
+
+    def _prewarm_tasks_panel(self):
+        """Draw the Tasks panel art once while idle, hidden, so the first
+        click on the crow doesn't stall ~0.5s generating it."""
+        if aero_tasks is None or self._usage_visible or not self._tasks_on():
+            return
+        try:
+            if self._tasks_panel is None:
+                self._tasks_panel = aero_tasks.TasksPanel(
+                    self, dp, UI_SCALE, TRANSPARENT_KEY, on_close=self._close_usage_panel)
+                tp = self._tasks_panel
+                tp.win.bind("<FocusOut>", self._stack_focus_out)
+                tp.canvas.bind("<Button-1>", lambda e: tp.win.focus_force(), add="+")
+            tp = self._tasks_panel
+            if not tp.visible:
+                tp.visible = True          # render() only draws when visible
+                try:
+                    tp.render()
+                finally:
+                    tp.visible = False
+        except Exception:
+            pass
+
+    def _show_tasks_panel(self):
+        if aero_tasks is None:
+            return
+        try:
+            if self._tasks_panel is None:
+                self._tasks_panel = aero_tasks.TasksPanel(
+                    self, dp, UI_SCALE, TRANSPARENT_KEY, on_close=self._close_usage_panel)
+                tp = self._tasks_panel
+                tp.win.bind("<FocusOut>", self._stack_focus_out)
+                tp.canvas.bind("<Button-1>", lambda e: tp.win.focus_force(), add="+")
+            self._tasks_panel.show()
+        except Exception as e:
+            try:
+                (STATE_DIR / "err.log").open("a", encoding="utf-8").write(f"tasks panel: {e!r}\n")
+            except Exception:
+                pass
+
+    def _stack_focus_out(self, event=None):
+        """Usage + tasks close together, only when focus leaves BOTH."""
+        if time.time() - self._usage_opened_at < 0.3:
+            return
+        self.root.after(80, self._stack_focus_check)
+
+    def _stack_focus_check(self):
+        if not self._usage_visible:
+            return
+        if self._tasks_panel is not None and getattr(self._tasks_panel, "busy", False):
+            return   # New task form or its file picker is open
+        try:
+            f = self.root.focus_get()
+        except Exception:
+            f = None
+        if f is not None:
+            try:
+                top = f.winfo_toplevel()
+            except Exception:
+                top = None
+            if top is self._usage_window or (
+                    self._tasks_panel is not None and self._tasks_panel.owns(f)):
+                return
+        self._close_usage_panel()
 
     def _usage_bar(self, c, x0, y0, x1, h, frac, fill):
         """Rounded track + rounded fill."""
@@ -2632,46 +2751,96 @@ class CrabPet:
     def _render_usage_panel(self):
         if not self._usage_visible or self._usage_canvas is None:
             return
-        c, wd, ht = self._usage_canvas, self.USAGE_W, self.USAGE_H
+        c, wd = self._usage_canvas, self.USAGE_W
+        # Real limits only exist when Claude Code reported them through the
+        # status line (terminal sessions; the desktop app doesn't run it).
+        # Without them: the estimated session row, plus a link to Settings.
+        now = time.time()
+        rl = self._rate_limits()
+        shift = 0 if rl else -dp(40)
+        ht = self._usage_h = self.USAGE_H + shift
         c.delete("all")
+        c.configure(height=ht)
         self._draw_glass(c, wd, ht)
         pad = dp(16)
         f_title = (GLASS_FONT_MED, 10)
         f_label = (GLASS_FONT, 8)
         f_value = (GLASS_FONT, 9)
         c.create_text(pad, dp(22), text="Claude usage", anchor="w", fill=GLASS_FG, font=f_title)
+        gx = pad + tkfont.Font(family=GLASS_FONT_MED, size=10).measure("Claude usage") + dp(14)
+        icon_fam = "Segoe Fluent Icons" if "Segoe Fluent Icons" in tkfont.families() else "Segoe MDL2 Assets"
+        gear = c.create_text(gx, dp(22), text="\uE713", anchor="center", fill=GLASS_FG_DIM,
+                             font=(icon_fam, 9))
+        c.tag_bind(gear, "<Button-1>", lambda e: self.root.after(60, self.open_settings))
+        c.tag_bind(gear, "<Enter>", lambda e: (c.itemconfigure(gear, fill=GLASS_FG),
+                                              c.configure(cursor="hand2")))
+        c.tag_bind(gear, "<Leave>", lambda e: (c.itemconfigure(gear, fill=GLASS_FG_DIM),
+                                              c.configure(cursor="")))
+
+        if rl:
+            age = now - rl.get("captured_at", now)
+            if age > 120:
+                c.create_text(wd - pad, dp(22), text=f"{usage_stats.fmt_duration(age)} ago",
+                              anchor="e", fill=GLASS_FG_DIM, font=f_label)
+        else:
+            link = c.create_text(wd - pad, dp(22), text="Limits ↗", anchor="e",
+                                 fill=GLASS_FG, font=f_label)
+            c.tag_bind(link, "<Button-1>", lambda e: webbrowser.open(self.USAGE_URL))
+            c.tag_bind(link, "<Enter>", lambda e: c.configure(cursor="hand2"))
+            c.tag_bind(link, "<Leave>", lambda e: c.configure(cursor=""))
+        # Session + week limits. A window Claude Code stopped reporting, or
+        # whose reset time has passed, has reset to 0%.
+        for y, key, label in ((dp(50), "five_hour", "Session"), (dp(98), "seven_day", "Week")):
+            if not rl:
+                break
+            c.create_text(pad, y, text=label, anchor="w", fill=GLASS_FG_DIM, font=f_label)
+            w = rl.get(key)
+            if not w or (w.get("resets_at") or 0) <= now:
+                pct, note = 0.0, "reset"
+            else:
+                pct = float(w.get("used_percentage") or 0)
+                note = f"resets in {usage_stats.fmt_duration(w['resets_at'] - now)}"
+            c.create_text(wd - pad, y, text=f"{round(pct)}%", anchor="e", fill=GLASS_FG, font=f_value)
+            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), pct / 100,
+                            self.USAGE_RED if pct >= 90 else self.USAGE_ORANGE)
+            if note:
+                c.create_text(pad, y + dp(31), text=note, anchor="w",
+                              fill=GLASS_FG_DIM, font=f_label)
+
         st = self._usage_stats
         if st is None:
-            c.create_text(wd / 2, ht / 2 + dp(8), text="Reading transcripts…",
+            c.create_text(wd / 2, dp(190) + shift, text="Reading transcripts…",
                           fill=GLASS_FG_DIM, font=f_label)
             return
         fmt = usage_stats.fmt_tokens
 
-        # Session: progress through Claude's 5-hour window + reset countdown.
-        y = dp(48)
-        c.create_text(pad, y, text="Session", anchor="w", fill=GLASS_FG_DIM, font=f_label)
-        left = None
-        if st["session_resets_in"] is not None:
-            left = st["session_resets_in"] - (time.time() - st["at"])
-        if left is not None and left > 0:
-            c.create_text(wd - pad, y, text=f"resets in {usage_stats.fmt_duration(left)}",
+        if not rl:
+            # Estimate from local transcripts: progress through the 5-hour
+            # window + reset countdown.
+            y = dp(48)
+            c.create_text(pad, y, text="Session", anchor="w", fill=GLASS_FG_DIM, font=f_label)
+            left = None
+            if st["session_resets_in"] is not None:
+                left = st["session_resets_in"] - (now - st["at"])
+            if left is not None and left > 0:
+                c.create_text(wd - pad, y, text=f"resets in {usage_stats.fmt_duration(left)}",
+                              anchor="e", fill=GLASS_FG_DIM, font=f_label)
+                self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8),
+                                1 - left / usage_stats.BLOCK, self.USAGE_ORANGE)
+                c.create_text(pad, y + dp(34), text=f"{fmt(st['session'])} tokens",
+                              anchor="w", fill=GLASS_FG, font=f_value)
+            else:
+                c.create_text(wd - pad, y, text="idle", anchor="e",
+                              fill=GLASS_FG_DIM, font=f_label)
+                self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), 0, self.USAGE_ORANGE)
+                c.create_text(pad, y + dp(34), text="No active session", anchor="w",
+                              fill=GLASS_FG, font=f_value)
+            c.create_text(wd - pad, y + dp(34), text=f"{st['replies_today']} replies today",
                           anchor="e", fill=GLASS_FG_DIM, font=f_label)
-            elapsed = 1 - left / usage_stats.BLOCK
-            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), elapsed, self.USAGE_ORANGE)
-            c.create_text(pad, y + dp(34), text=f"{fmt(st['session'])} tokens",
-                          anchor="w", fill=GLASS_FG, font=f_value)
-        else:
-            c.create_text(wd - pad, y, text="idle", anchor="e",
-                          fill=GLASS_FG_DIM, font=f_label)
-            self._usage_bar(c, pad, y + dp(12), wd - pad, dp(8), 0, self.USAGE_ORANGE)
-            c.create_text(pad, y + dp(34), text="No active session", anchor="w",
-                          fill=GLASS_FG, font=f_value)
-        c.create_text(wd - pad, y + dp(34), text=f"{st['replies_today']} replies today",
-                      anchor="e", fill=GLASS_FG_DIM, font=f_label)
 
         # Week: daily bars for the last 7 days (today in orange).
-        y = dp(110)
-        c.create_text(pad, y, text="This week", anchor="w", fill=GLASS_FG_DIM, font=f_label)
+        y = dp(150) + shift
+        c.create_text(pad, y, text="Last 7 days", anchor="w", fill=GLASS_FG_DIM, font=f_label)
         c.create_text(wd - pad, y, text=fmt(st["week"]), anchor="e",
                       fill=GLASS_FG, font=f_value)
         days = st["days"]
@@ -2701,14 +2870,50 @@ class CrabPet:
             top = self.root.winfo_y()
             bottom = top + self.root.winfo_height()
             x = crab_x + (crab_w - self.USAGE_W) // 2
-            y = top - self.USAGE_H - dp(6)
+            uh = getattr(self, "_usage_h", self.USAGE_H)
+            tp = self._tasks_panel if (self._tasks_panel is not None
+                                       and self._tasks_panel.visible) else None
+            stack = (tp.h + dp(6)) if tp else 0
+            y = top - uh - dp(6)
+            above = True
+            side = None  # tasks panel beside the usage panel instead of stacked
+            tx = x + self.USAGE_W // 2
             area = monitor_work_area(crab_x + crab_w // 2, top + dp(20))
             if area:
-                left, mon_top, right, _b = area
+                left, mon_top, right, mon_bot = area
                 x = max(left + dp(4), min(x, right - self.USAGE_W - dp(4)))
-                if y < mon_top + dp(4):
+                tw = dp(aero_tasks.TasksPanel.W) if tp else 0
+                tx = max(left + dp(4) + tw // 2, min(crab_x + crab_w // 2, right - dp(4) - tw // 2))
+                room_above = (top - dp(6)) - (mon_top + dp(4))
+                room_below = (mon_bot - dp(4)) - (bottom + dp(6))
+                if uh + stack <= room_above:
+                    pass
+                elif uh + stack <= room_below:
                     y = bottom + dp(6)
+                    above = False
+                else:
+                    # The stack doesn't fit either way: open on the roomier
+                    # side, keep it on screen, and put the tasks panel beside it.
+                    above = room_above >= room_below
+                    y = top - uh - dp(6) if above else bottom + dp(6)
+                    y = max(mon_top + dp(4), min(y, mon_bot - dp(4) - uh))
+                    if tp:
+                        side = True
+                        if x + self.USAGE_W + dp(6) + tw <= right - dp(4):
+                            tx = x + self.USAGE_W + dp(6) + tw // 2
+                        else:
+                            tx = max(left + dp(4) + tw // 2, x - dp(6) - tw // 2)
             self._usage_window.geometry(f"+{x}+{y}")
+            if tp:
+                if side:
+                    if above:
+                        tp.place(tx, y_bottom=y + uh)
+                    else:
+                        tp.place(tx, y_top=y)
+                elif above:
+                    tp.place(tx, y_bottom=y - dp(6))
+                else:
+                    tp.place(tx, y_top=y + uh + dp(6))
         except Exception:
             pass
 
@@ -3373,7 +3578,21 @@ class CrabPet:
         self.update_animation()
         self._reanchor()
         self._update_pill_window()
+        self._check_task_bubble()
         self.root.after(300, self.poll)
+
+    def _check_task_bubble(self):
+        """'Task made' speech bubbles queued in state/task_notices.json."""
+        try:
+            if getattr(self, "_task_bubble", None) is None:
+                import task_bubble
+                self._task_bubble = task_bubble.TaskBubble(self)
+            self._task_bubble.check()
+        except Exception as e:
+            try:
+                (STATE_DIR / "err.log").open("a", encoding="utf-8").write(f"task bubble: {e!r}\n")
+            except Exception:
+                pass
 
     def _force_topmost(self):
         """Re-assert HWND_TOPMOST on the crab window AND on any visible
@@ -3425,6 +3644,8 @@ class CrabPet:
             bump(self.pill_window)
         if getattr(self, "_usage_visible", False):
             bump(self._usage_window)
+            if self._tasks_panel is not None and self._tasks_panel.visible:
+                bump(self._tasks_panel.win)
         if getattr(self, "_emote_visible", False):
             bump(self.emote_window)
         if getattr(self, "_delete_visible", False):
