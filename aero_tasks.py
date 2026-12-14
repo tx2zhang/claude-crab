@@ -1718,9 +1718,11 @@ class TasksPanel:
         todo = task_data.apply_order("To do", [t for t in live if t["status"] == "Not started"])
         sg = self._suggestions() or {}
         sg_by = {it.get("task_id"): it for it in sg.get("items", []) if it.get("task_id")}
-        # suggestions set the priority of Up next; the rest keep your order
+        # Up next keeps your order; the daily picks only rank cards you never placed
+        placed = set(task_data.load_order().get("To do", []))
         rank = {it.get("task_id"): i for i, it in enumerate(sg.get("items", []))}
-        todo.sort(key=lambda t: rank.get(t["id"], 99))
+        todo = ([t for t in todo if t["id"] in placed] +
+                sorted((t for t in todo if t["id"] not in placed), key=lambda t: rank.get(t["id"], 99)))
         waiting = {"Testing": [t for t in live if task_data.section_of(t["status"]) == "Testing"],
                    "With dev": [t for t in live if task_data.section_of(t["status"]) == "With dev"]}
         return motion, todo, waiting, sg_by

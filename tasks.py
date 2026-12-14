@@ -97,11 +97,11 @@ def save_order(section, ids):
 
 def apply_order(section, tasks):
     """Cards you placed keep your order; cards you never placed (new ones)
-    go on top, newest first."""
+    go underneath, oldest first, so nothing new bumps your top picks."""
     order = {tid: i for i, tid in enumerate(load_order().get(section, []))}
-    new = [t for t in tasks if t["id"] not in order]
+    new = sorted((t for t in tasks if t["id"] not in order), key=lambda t: t.get("started") or "")
     placed = sorted((t for t in tasks if t["id"] in order), key=lambda t: order[t["id"]])
-    return new + placed
+    return placed + new
 
 
 def has_token():
