@@ -131,6 +131,9 @@ class TaskStore:
         tasks = {t["id"]: dict(t, orig_status=t.get("status")) for t in cache.get("tasks", [])}
         for q in queue:
             t = tasks.get(q["id"])
+            if q.get("op") == "delete":
+                tasks.pop(q["id"], None)
+                continue
             if q.get("op") == "create":
                 tasks[q["id"]] = {"id": q["id"], "title": q["title"], "status": q.get("status") or "Not started",
                                   "orig_status": q.get("status") or "Not started",
@@ -166,6 +169,19 @@ class TaskStore:
                 queue.append({"op": "move", "id": task["id"], "url": task.get("url"),
                               "title": task.get("title"), "to": to_status,
                               "at": time.time()})
+            _write(QUEUE_FILE, queue)
+        self.push_async()
+
+    def delete(self, task):
+        """Delete a card: Notion moves it to Trash (restorable there for 30 days).
+        A card not in Notion yet is just dropped."""
+        if task.get("local"):
+            self.unqueue(task["id"])
+            return
+        with self.lock:
+            queue = [q for q in _read(QUEUE_FILE, []) if q["id"] != task["id"]]
+            queue.append({"op": "delete", "id": task["id"], "url": task.get("url"),
+                          "title": task.get("title"), "at": time.time()})
             _write(QUEUE_FILE, queue)
         self.push_async()
 
@@ -289,6 +305,8 @@ class TaskStore:
                         self._req("POST", "/pages", {
                             "parent": {"database_id": cfg["database_id"]},
                             "properties": props})
+                    elif q["op"] == "delete":
+                        self._req("PATCH", f"/pages/{q['id']}", {"archived": True})
                     else:
                         props = {"Status": {"select": {"name": q["to"]}},
                                  "Last Date Changed": {"date": {"start": today}}}

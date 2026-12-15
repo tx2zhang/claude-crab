@@ -2201,6 +2201,7 @@ class TasksPanel:
 
     def _hide_view(self):
         self._view_id = None
+        self._view_del = None
         vw = getattr(self, "_view_win", None)
         if vw is not None:
             try:
@@ -2438,10 +2439,33 @@ class TasksPanel:
             vc.tag_bind(tg, "<Enter>", lambda e: vc.configure(cursor="hand2"))
             vc.tag_bind(tg, "<Leave>", lambda e: vc.configure(cursor=""))
             ax += bw + dp(8)
+        # red Delete, right-aligned; first click asks to confirm
+        self._view_del = getattr(self, "_view_del", None)
+        armed = self._view_del == tid
+        name = "Confirm delete" if armed else "Delete"
+        bw = self.f_small.measure(name) + dp(20)
+        img = self._photo(("vdel", name, bw, bh), lambda bw=bw: art.gel(bw, bh, (255, 118, 108), (214, 52, 52)))
+        dx = w - pad - bw
+        vc.create_image(dx, y, image=img, anchor="nw", tags=("vdel",))
+        vc.create_text(dx + bw // 2, y + bh // 2, text=name, fill="#ffffff", font=self.f_small, tags=("vdel",))
+        vc.tag_bind("vdel", "<Button-1>", lambda e, t=t: self._delete_task(t))
+        vc.tag_bind("vdel", "<Enter>", lambda e: vc.configure(cursor="hand2"))
+        vc.tag_bind("vdel", "<Leave>", lambda e: vc.configure(cursor=""))
 
         vw.geometry(f"{w}x{h}+{sx}+{sy}")
         vw.deiconify()
         vw.lift()
+
+    def _delete_task(self, t):
+        if self._view_del != t["id"]:
+            self._view_del = t["id"]            # arm: button turns into "Confirm delete"
+            self._show_view(t["id"], animate=False)
+            return
+        self._view_del = None
+        self._checked.pop(t["id"], None)
+        self._hide_view()
+        self.store.delete(t)
+        self.render()
 
     def _view_bg(self, w, h, col):
         from PIL import ImageDraw
