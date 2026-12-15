@@ -166,5 +166,7 @@ def fmt_tokens(n):
 
 def fmt_duration(sec):
     sec = max(0, int(sec))
-    h, m = sec // 3600, (sec % 3600) // 60
+    d, h, m = sec // 86400, (sec % 86400) // 3600, (sec % 3600) // 60
+    if d:
+        return f"{d}d {h}h"
     return f"{h}h {m}m" if h else f"{m}m"
